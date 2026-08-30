@@ -5032,8 +5032,14 @@ static void reduce_referrers(symbol *root)
       if (sym->ident==iFUNCTN
           && (sym->usage & uNATIVE)==0
           && (sym->usage & uPUBLIC)==0 && strcmp(sym->name,uMAINFUNC)!=0 && strcmp(sym->name,uENTRYFUNC)!=0
+          && sym->compound==0
           && !has_referrers(sym))
       {
+        /* Mark the function as processed. Without this marker, every pass
+         * scans the complete symbol table again for all functions that were
+         * already removed in an earlier pass. The compound field is unused
+         * for global functions and is reset below before later analyses. */
+        sym->compound=-1;
         sym->usage&=~(uREAD | uWRITTEN);  /* erase usage bits if there is no referrer */
         /* find all symbols that are referred by this symbol */
         for (ref=root->next; ref!=NULL; ref=ref->next) {
@@ -5058,6 +5064,11 @@ static void reduce_referrers(symbol *root)
     } /* for */
     /* after removing a symbol, check whether more can be removed */
   } while (restart>0);
+
+  for (sym=root->next; sym!=NULL; sym=sym->next) {
+    if (sym->ident==iFUNCTN && sym->compound==-1)
+      sym->compound=0;
+  } /* for */
 }
 
 #if !defined SC_LIGHT
