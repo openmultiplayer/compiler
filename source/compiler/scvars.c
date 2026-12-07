@@ -117,7 +117,7 @@ SC_VDEFINE char *sc_tokens[] = {
   "forward", "goto", "if", "__nameof", "native", "new", "operator", "__pragma",
   "public", "return", "sizeof", "sleep", "state", "static", "__static_assert",
   "__static_check", "stock", "switch", "tagof", "*then", "while",
-  "#assert", "#define", "#else", "#elseif", "#emit", "#endif", "#endinput",
+  "#assert", "#define", "#staticdef", "#else", "#elseif", "#emit", "#endif", "#endinput",
   "#endscript", "#error", "#file", "#if", "#include", "#line", "#pragma",
   "#tryinclude", "#undef", "#warning",
   ";", ";", "-integer value-", "-rational value-", "-identifier-",

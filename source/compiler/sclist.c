@@ -50,7 +50,7 @@ SC_FUNC char* duplicatestring(const char* sourcestring)
 }
 
 
-static stringpair *insert_stringpair(stringpair *root,char *first,char *second,int matchlength)
+static stringpair *insert_stringpair(stringpair *root,char *first,char *second,int matchlength,short owner_file)
 {
   stringpair *cur,*pred;
 
@@ -63,6 +63,7 @@ static stringpair *insert_stringpair(stringpair *root,char *first,char *second,i
   cur->first=duplicatestring(first);
   cur->second=duplicatestring(second);
   cur->matchlength=matchlength;
+  cur->owner_file=owner_file;
   if (cur->first==NULL || cur->second==NULL) {
     free(cur->first);
     free(cur->second);
@@ -213,7 +214,7 @@ SC_FUNC stringpair *insert_alias(char *name,char *alias)
   assert(strlen(name)<=sNAMEMAX);
   assert(alias!=NULL);
   assert(strlen(alias)<=sNAMEMAX);
-  if ((cur=insert_stringpair(&alias_tab,name,alias,strlen(name)))==NULL)
+  if ((cur=insert_stringpair(&alias_tab,name,alias,strlen(name),-1))==NULL)
     error(103);       /* insufficient memory (fatal error) */
   return cur;
 }
@@ -270,13 +271,13 @@ static void adjustindex(char c)
   substindex[(int)c-PUBLIC_CHAR]=cur;
 }
 
-SC_FUNC stringpair *insert_subst(char *pattern,char *substitution,int prefixlen)
+SC_FUNC stringpair *insert_subst(char *pattern,char *substitution,int prefixlen,short owner_file)
 {
   stringpair *cur;
 
   assert(pattern!=NULL);
   assert(substitution!=NULL);
-  if ((cur=insert_stringpair(&substpair,pattern,substitution,prefixlen))==NULL)
+  if ((cur=insert_stringpair(&substpair,pattern,substitution,prefixlen,owner_file))==NULL)
     error(103);       /* insufficient memory (fatal error) */
   adjustindex(*pattern);
   return cur;
@@ -284,14 +285,56 @@ SC_FUNC stringpair *insert_subst(char *pattern,char *substitution,int prefixlen)
 
 SC_FUNC stringpair *find_subst(char *name,int length)
 {
-  stringpair *item;
+  stringpair *item,*global=NULL;
   assert(name!=NULL);
   assert(length>0);
   assert(*name>='A' && *name<='Z' || *name>='a' && *name<='z' || *name=='_' || *name==PUBLIC_CHAR);
   item=substindex[(int)*name-PUBLIC_CHAR];
   if (item!=NULL)
     item=find_stringpair(item,name,length);
-  return item;
+  /* prefer a file-local macro for the current file, otherwise fall back to global */
+  while (item!=NULL) {
+    if (item->owner_file==fcurrent)
+      return item;
+    if (item->owner_file<0 && global==NULL)
+      global=item;
+    item=item->next;
+    if (item!=NULL)
+      item=find_stringpair(item,name,length);
+  } /* while */
+  return global;
+}
+
+SC_FUNC stringpair *find_subst_by_owner(char *name,int length,short owner_file)
+{
+  stringpair *item;
+  assert(name!=NULL);
+  assert(length>0);
+  item=substindex[(int)*name-PUBLIC_CHAR];
+  if (item!=NULL)
+    item=find_stringpair(item,name,length);
+  while (item!=NULL) {
+    if (item->owner_file==owner_file)
+      return item;
+    item=item->next;
+    if (item!=NULL)
+      item=find_stringpair(item,name,length);
+  } /* while */
+  return NULL;
+}
+
+SC_FUNC int delete_subst_by_owner(char *name,int length,short owner_file)
+{
+  stringpair *item;
+  assert(name!=NULL);
+  assert(length>0);
+  assert(*name>='A' && *name<='Z' || *name>='a' && *name<='z' || *name=='_' || *name==PUBLIC_CHAR);
+  item=find_subst_by_owner(name,length,owner_file);
+  if (item==NULL)
+    return FALSE;
+  delete_stringpair(&substpair,item);
+  adjustindex(*name);
+  return TRUE;
 }
 
 SC_FUNC int delete_subst(char *name,int length)
@@ -300,14 +343,40 @@ SC_FUNC int delete_subst(char *name,int length)
   assert(name!=NULL);
   assert(length>0);
   assert(*name>='A' && *name<='Z' || *name>='a' && *name<='z' || *name=='_' || *name==PUBLIC_CHAR);
-  item=substindex[(int)*name-PUBLIC_CHAR];
-  if (item!=NULL)
-    item=find_stringpair(item,name,length);
+  /* prefer deleting a file-local macro from the current file, then global */
+  item=find_subst_by_owner(name,length,fcurrent);
+  if (item==NULL)
+    item=find_subst_by_owner(name,length,-1);
   if (item==NULL)
     return FALSE;
   delete_stringpair(&substpair,item);
   adjustindex(*name);
   return TRUE;
+}
+
+SC_FUNC void delete_subst_by_file(short owner_file)
+{
+  stringpair *cur,*next;
+  int i,changed;
+
+  assert(owner_file>=0);
+  cur=substpair.next;
+  changed=FALSE;
+  while (cur!=NULL) {
+    next=cur->next;
+    if (cur->owner_file==owner_file) {
+      delete_stringpair(&substpair,cur);
+      changed=TRUE;
+    } /* if */
+    cur=next;
+  } /* while */
+  if (changed) {
+    for (i=0; i<arraysize(substindex); i++)
+      substindex[i]=NULL;
+    for (cur=substpair.next; cur!=NULL; cur=cur->next)
+      if (substindex[(int)*cur->first-PUBLIC_CHAR]==NULL)
+        adjustindex(*cur->first);
+  } /* if */
 }
 
 SC_FUNC void delete_substtable(void)
