@@ -304,6 +304,7 @@ typedef struct s_stringpair {
   char *first;
   char *second;
   int matchlength;
+  short owner_file; /* -1 = global (#define), >=0 = file-local (#staticdef) */
 } stringpair;
 
 typedef struct s_valuepair {
@@ -444,6 +445,7 @@ enum {
   /* compiler directives */
   tpASSERT, /* #assert */
   tpDEFINE,
+  tpSTATICDEF, /* #staticdef */
   tpELSE, /* #else */
   tpELSEIF, /* #elseif */
   tpEMIT,
@@ -892,7 +894,10 @@ SC_FUNC void delete_aliastable(void);
 SC_FUNC stringlist *insert_path(char *path);
 SC_FUNC char *get_path(int index);
 SC_FUNC void delete_pathtable(void);
-SC_FUNC stringpair *insert_subst(char *pattern,char *substitution,int prefixlen);
+SC_FUNC stringpair *insert_subst(char *pattern,char *substitution,int prefixlen,short owner_file);
+SC_FUNC stringpair *find_subst_by_owner(char *name,int length,short owner_file);
+SC_FUNC int delete_subst_by_owner(char *name,int length,short owner_file);
+SC_FUNC void delete_subst_by_file(short owner_file);
 SC_FUNC stringpair *find_subst(char *name,int length);
 SC_FUNC int delete_subst(char *name,int length);
 SC_FUNC void delete_substtable(void);

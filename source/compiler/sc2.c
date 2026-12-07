@@ -387,6 +387,9 @@ static void readline(unsigned char *line)
         return;
       } /* if */
       fline=i;
+      #if !defined NO_DEFINE
+        delete_subst_by_file(fcurrent); /* remove file-local #staticdef macros */
+      #endif
       fcurrent=(short)POPSTK_I();
       icomment=(short)POPSTK_I();
       imlstring=(short)POPSTK_I();
@@ -1530,13 +1533,15 @@ static int command(void)
   } /* case */
 #endif
 #if !defined NO_DEFINE
-  case tpDEFINE: {
+  case tpDEFINE:
+  case tpSTATICDEF: {
     ret=CMD_DEFINE;
     if (!SKIPPING) {
       char *pattern,*substitution;
       const unsigned char *start,*end;
       int count,prefixlen;
       stringpair *def;
+      short owner_file = (tok==tpSTATICDEF) ? fcurrent : -1;
       /* find the pattern to match */
       while (*lptr<=' ' && *lptr!='\0')
         lptr++;
@@ -1598,18 +1603,19 @@ static int command(void)
         substitution[count++]=*lptr++;
       } /* while */
       substitution[count]='\0';
-      /* check whether the definition already exists */
+      /* check whether the definition already exists in the same scope */
       for (prefixlen=0,start=(unsigned char*)pattern; alphanum(*start); prefixlen++,start++)
         /* nothing */;
       assert(prefixlen>0);
-      if ((def=find_subst(pattern,prefixlen))!=NULL) {
+      def=find_subst_by_owner(pattern,prefixlen,owner_file);
+      if (def!=NULL) {
         if (strcmp(def->first,pattern)!=0 || strcmp(def->second,substitution)!=0)
           error(201,pattern);   /* redefinition of macro (non-identical) */
-        delete_subst(pattern,prefixlen);
+        delete_subst_by_owner(pattern,prefixlen,owner_file);
       } /* if */
       /* add the pattern/substitution pair to the list */
       assert(!strempty(pattern));
-      insert_subst(pattern,substitution,prefixlen);
+      insert_subst(pattern,substitution,prefixlen,owner_file);
       free(pattern);
       free(substitution);
     } /* if */
