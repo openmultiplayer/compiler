@@ -3609,10 +3609,10 @@ static int parse_funcname(char *fname,int *tag1,int *tag2,char *opname)
   char *ptr,*name;
   int unary;
 
-  /* tags are only positive, so if the function name starts with a '-',
-   * the operator is an unary '-' or '--' operator.
+  /* tags are only positive, so if the function name starts with a '-' or '+',
+   * it is an unary operator (and strtol() must not take it for a sign).
    */
-  if (*fname=='-') {
+  if (*fname=='-' || *fname=='+') {
     *tag1=0;
     unary=TRUE;
     ptr=fname;
