@@ -661,6 +661,8 @@ static constvalue *find_closest_automaton_for_state(const char *statename,int fs
   int dist,max_dist,closest_dist=INT_MAX;
 
   assert(statename!=NULL);
+  if (ptr==NULL)
+    return NULL;                /* there are no states at all */
   max_dist=get_max_dist(statename);
   automaton=automaton_findid(ptr->index);
   assert(automaton!=NULL);
