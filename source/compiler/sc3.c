@@ -52,6 +52,7 @@ static int hier6(value *lval);
 static int hier5(value *lval);
 static int hier4(value *lval);
 static int hier3(value *lval);
+static int operand(value *lval);
 static int hier2(value *lval);
 static int hier1(value *lval1);
 static int primary(value *lval);
@@ -68,6 +69,8 @@ static int bitwise_opercount;   /* count of bitwise operators in an expression *
 static int decl_heap=0;
 static int lval_stgidx=0;
 static cell lval_cidx=0;
+#define NOT_READ (-1)
+static int left_lvalue=NOT_READ;/* of a left operand that was read ahead */
 
 /* Function addresses of binary operators for signed operations */
 static void (*op1[17])(void) = {
@@ -104,16 +107,17 @@ static void (*op1[17])(void) = {
  */
 static int nextop(int *opidx,int *list)
 {
-  *opidx=0;
-  while (*list){
-    if (matchtoken(*list)){
+  cell val;
+  char *str;
+  int tok=lex(&val,&str);
+
+  for (*opidx=0; list[*opidx]!=0; *opidx+=1) {
+    if (list[*opidx]==tok) {
       sc_allowproccall=FALSE;
       return TRUE;      /* found! */
-    } else {
-      list+=1;
-      *opidx+=1;
     } /* if */
-  } /* while */
+  } /* for */
+  lexpush();
   return FALSE;         /* entire list scanned, nothing found */
 }
 
@@ -1139,6 +1143,7 @@ static int hier14(value *lval1)
 
 static int hier13(value *lval)
 {
+  short save_allowtags;
   int lvalue=plnge1(hier12,lval);
   if (matchtoken('?')) {
     int locheap=decl_heap;      /* save current heap delta */
@@ -1165,7 +1170,7 @@ static int hier13(value *lval)
       assert(result);           /* pop off equally many items than were pushed */
     } /* if */
     jmp_eq0(flab1);             /* go to second expression if primary register==0 */
-    PUSHSTK_I(sc_allowtags);
+    save_allowtags=sc_allowtags;
     sc_allowtags=FALSE;         /* do not allow tagnames here (colon is a special token) */
     if (sc_status==statWRITE) {
       modheap(heap1*sizeof(cell));
@@ -1175,7 +1180,7 @@ static int hier13(value *lval)
       rvalue(lval);
     if (lval->ident==iCONSTEXPR)        /* load constant here */
       ldconst(lval->constval,sPRI);
-    sc_allowtags=(short)POPSTK_I();     /* restore */
+    sc_allowtags=save_allowtags;        /* restore */
     heap1=decl_heap-locheap;    /* save heap space used in "true" branch */
     assert(heap1>=0);
     decl_heap=locheap;          /* restore heap delta */
@@ -1243,8 +1248,34 @@ static int list10[] = {tlEQ,tlNE,0};
 static int list11[] = {tlAND,0};
 static int list12[] = {tlOR,0};
 
+static int isbinaryop(int tok)
+{
+  switch (tok) {
+  case '*': case '/': case '%':
+  case '+': case '-':
+  case tSHL: case tSHR: case tSHRU:
+  case '&': case '^': case '|':
+  case tlLE: case tlGE: case '<': case '>':
+  case tlEQ: case tlNE:
+  case tlAND: case tlOR:
+    return TRUE;
+  } /* switch */
+  return FALSE;
+}
+
+/* only the few operands with an operator behind them go through all levels */
 static int hier12(value *lval)
 {
+  int lvalue,tok;
+  cell val;
+  char *st;
+
+  lvalue=plnge1(hier2,lval);
+  tok=lex(&val,&st);
+  lexpush();
+  if (!isbinaryop(tok))
+    return lvalue;
+  left_lvalue=lvalue;
   return skim(list12,jmp_ne0,1,0,hier11,lval);
 }
 
@@ -1291,7 +1322,17 @@ static int hier4(value *lval)
 
 static int hier3(value *lval)
 { /* *, /, % */
-  return plnge(list3,0,hier2,lval,NULL,FALSE);
+  return plnge(list3,0,operand,lval,NULL,FALSE);
+}
+
+static int operand(value *lval)
+{
+  int lvalue=left_lvalue;
+
+  if (lvalue==NOT_READ)
+    return hier2(lval);
+  left_lvalue=NOT_READ;
+  return lvalue;
 }
 
 static int hier2(value *lval)
@@ -2045,8 +2086,8 @@ static int primary(value *lval)
 
   if (matchtoken('(')) {        /* sub-expression - (expression,...) */
     int first=TRUE;
-    PUSHSTK_I(sc_intest);
-    PUSHSTK_I(sc_allowtags);
+    const short save_intest=sc_intest;
+    const short save_allowtags=sc_allowtags;
 
     sc_intest=FALSE;            /* no longer in "test" expression */
     sc_allowtags=TRUE;          /* allow tagnames to be used in parenthesized expressions */
@@ -2070,8 +2111,8 @@ static int primary(value *lval)
     needtoken(')');
     lexclr(FALSE);              /* clear lex() push-back, it should have been
                                  * cleared already by needtoken() */
-    sc_allowtags=(short)POPSTK_I();
-    sc_intest=(short)POPSTK_I();
+    sc_allowtags=save_allowtags;
+    sc_intest=save_intest;
     return lvalue;
   } /* if */
 

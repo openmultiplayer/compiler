@@ -1,0 +1,7 @@
+{
+  'test_type': 'output_check',
+  'errors': """
+unknown_state.pwn(3) : error 087: unknown state "nope" for automaton "<main>"
+unknown_state.pwn(3) : error 036: empty statement
+  """
+}

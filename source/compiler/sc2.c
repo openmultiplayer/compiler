@@ -27,7 +27,6 @@
 #include <string.h>
 #include <ctype.h>
 #include <math.h>
-#include <sys/stat.h>
 #include "lstring.h"
 #include "sc.h"
 #if defined LINUX || defined __FreeBSD__ || defined __OpenBSD__
@@ -36,12 +35,6 @@
 
 #if defined FORTIFY
   #include <alloc/fortify.h>
-#endif
-
-#if defined __WIN32__ || defined _WIN32 || defined _Windows
-  #if !defined S_ISDIR
-    #define S_ISDIR(m) (((m) & _S_IFDIR) == _S_IFDIR)
-  #endif
 #endif
 
 /* flags for litchar() */
@@ -64,12 +57,29 @@ static void rectok(char *tokptr,int whitespace);
 #define HANDLED_ELSE  4 /* bit field in "#if" stack */
 #define SKIPPING      (skiplevel>0 && (ifstack[skiplevel-1] & SKIPMODE)==SKIPMODE)
 
+#define CHR_ALPHA     1 /* with "_" and PUBLIC_CHAR */
+#define CHR_DIGIT     2
+#define CHR_COMMENT   4 /* has a meaning in stripcomment() */
+static const unsigned char chrtypes[256]={
+  4,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+  0,4,4,0,0,0,0,4,0,0,0,0,0,0,0,4,
+  2,2,2,2,2,2,2,2,2,2,0,0,0,0,0,0,
+  1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+  1,1,1,1,1,1,1,1,1,1,1,0,4,0,0,1,
+  0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+  1,1,1,1,1,1,1,1,1,1,1,0,0,0,0,0
+};
+#define CHRTYPE(c)    chrtypes[(unsigned char)(c)]
+
 static short icomment;  /* currently in multiline comment? */
 static short imlstring; /* currently in multiline string? */
 static char ifstack[sCOMP_STACK]; /* "#if" stack */
 static short iflevel;   /* nesting level if #if/#else/#endif */
 static short skiplevel; /* level at which we started skipping (including nested #if .. #endif) */
+static srcskip skipped; /* "src" is NULL if the lines cannot be skipped at once later */
 static unsigned char term_expr[] = "";
+static const unsigned char *preproc_end=NULL; /* end of the preprocessor expression being parsed */
 static int listline=-1; /* "current line" for the list file */
 static short iskipwspace=FALSE; /* skipped whitespace(s) before the last read token? */
 
@@ -137,8 +147,7 @@ SC_FUNC int plungequalifiedfile(char *name,char new_extensions)
   unsigned int skipped_extensions = new_extensions ? 0 : 1;
   static char extensions[][6] = { "", ".inc", ".p", ".pawn", ".pwn" };
   int found;
-  struct stat st;
-  FILE *fp;
+  srcfile *fp;
   char *path;
   char *real_path;
   char *ext;
@@ -171,9 +180,7 @@ SC_FUNC int plungequalifiedfile(char *name,char new_extensions)
             *ptr=DIRSEP_CHAR;
       }
     #endif
-    stat(real_path, &st);
-    if (!S_ISDIR(st.st_mode))   /* ignore directories with the same name */
-      fp=(FILE*)pc_opensrc(real_path);
+    fp=srcopen(real_path);
     if (fp==NULL) {
       *ext='\0';                /* on failure, restore filename */
       found=FALSE;
@@ -359,7 +366,7 @@ static void doinclude(int silent)
  */
 static void readline(unsigned char *line)
 {
-  int i,num,cont;
+  int i,num,cont,len;
   unsigned char *ptr;
 
   if (lptr==term_expr)
@@ -367,11 +374,11 @@ static void readline(unsigned char *line)
   num=sLINEMAX;
   cont=FALSE;
   do {
-    if (inpf==NULL || pc_eofsrc(inpf)) {
+    if (inpf==NULL || inpf->eof) {
       if (cont)
         error(49);        /* invalid line continuation */
       if (inpf!=NULL && inpf!=inpf_org)
-        pc_closesrc(inpf);
+        srcclose(inpf);
       i=POPSTK_I();
       if (i==-1) {        /* All's done; popstk() returns "stack is empty" */
         freading=FALSE;
@@ -397,13 +404,13 @@ static void readline(unsigned char *line)
       curlibrary=(constvalue *)POPSTK_P();
       free(inpfname);           /* return memory allocated for the include file name */
       inpfname=(char *)POPSTK_P();
-      inpf=(FILE *)POPSTK_P();
+      inpf=(srcfile *)POPSTK_P();
       insert_dbgfile(inpfname);
       setfiledirect(inpfname);
       listline=-1;              /* force a #line directive when changing the file */
     } /* if */
 
-    if (pc_readsrc(inpf,line,num)==NULL) {
+    if (srcgets(inpf,line,num)==NULL) {
       *line='\0';     /* delete line */
       cont=FALSE;
     } else {
@@ -416,11 +423,13 @@ static void readline(unsigned char *line)
           memmove(line,ptr,strlen((char*)ptr)+1);
       } /* if */
       cont=FALSE;
+      len=strlen((char*)line);
+      ptr= (len>0 && line[len-1]=='\n') ? line+len-1 : NULL;
       /* check whether a full line was read */
-      if (strchr((char*)line,'\n')==NULL && !pc_eofsrc(inpf))
+      if (ptr==NULL && !inpf->eof)
         error(75);      /* line too long */
       /* check if the next line must be concatenated to this line */
-      if ((ptr=(unsigned char*)strchr((char*)line,'\n'))==NULL)
+      if (ptr==NULL)
         ptr=(unsigned char*)strchr((char*)line,'\r');
       if (ptr!=NULL && ptr>line) {
         assert(*(ptr+1)=='\0'); /* '\n' or '\r' should be last in the string */
@@ -433,10 +442,11 @@ static void readline(unsigned char *line)
            */
           *ptr++='\a';
           *ptr='\0';    /* erase '\n' (and any trailing whitespace) */
+          len=(int)(ptr-line);
         } /* if */
       } /* if */
-      num-=strlen((char*)line);
-      line+=strlen((char*)line);
+      num-=len;
+      line+=len;
     } /* if */
     fline+=1;
     setlineconst(fline);
@@ -545,8 +555,10 @@ static int stripcomment(unsigned char *line)
             } /* if */
           } /* if */
         #endif
-        *line=' ';      /* replace comments by spaces */
-        line+=1;
+        *line++=' ';    /* replace comments by spaces */
+        if (icomment==1)
+          while (*line!='*' && *line!='/' && *line!='\0')
+            *line++=' ';
       } /* if */
     } else {
       if (*line=='/' && *(line+1)=='*'){
@@ -554,7 +566,7 @@ static int stripcomment(unsigned char *line)
         icomment=1;     /* start comment */
         #if !defined SC_LIGHT
           /* there must be two "*" behind the slash and then white space */
-          if (*(line+2)=='*' && *(line+3)<=' ') {
+          if (sc_makereport && *(line+2)=='*' && *(line+3)<=' ') {
             /* if we are not in a function, we must attach the previous block
              * to the global documentation
              */
@@ -591,7 +603,7 @@ static int stripcomment(unsigned char *line)
           }
         }
         #if !defined SC_LIGHT
-          if (*(line+2)=='/' && *(line+3)<=' ') {
+          if (sc_makereport && *(line+2)=='/' && *(line+3)<=' ') {
             /* documentation comment */
             char *str=(char*)line+3;
             char *end;
@@ -643,6 +655,12 @@ static int stripcomment(unsigned char *line)
           if (*line!='!')
             rawmode=0;
           line+=1;
+          if (incommand==0 && (CHRTYPE(*line) & CHR_COMMENT)==0) {
+            rawmode=0;
+            do {
+              line+=1;
+            } while ((CHRTYPE(*line) & CHR_COMMENT)==0);
+          } /* if */
         } /* if */
       } /* if */
     } /* if */
@@ -974,7 +992,9 @@ static int preproc_expr(cell *val,int *tag)
   term=strchr((char*)pline,'\0');
   assert(term!=NULL);
   chrcat((char*)pline,PREPROC_TERM);    /* the "DEL" code (see SC.H) */
+  preproc_end=(unsigned char*)term;
   result=constexpr(val,tag,NULL);       /* get value (or 0 on error) */
+  preproc_end=NULL;
   *term='\0';                           /* erase the token (if still present) */
   lexclr(FALSE);                        /* clear any "pushed" tokens */
   return result;
@@ -1428,7 +1448,7 @@ static int command(void)
       check_empty(lptr);
       assert(inpf!=NULL);
       if (inpf!=inpf_org)
-        pc_closesrc(inpf);
+        srcclose(inpf);
       inpf=NULL;
     } /* if */
     break;
@@ -1663,6 +1683,7 @@ static int command(void)
       ret=CMD_NONE; /* process as normal line */
     }
     litidx=0;       /* this directive was added to the literal queue - reset it */
+    skipped.src=NULL;   /* the queue must be reset every time */
   } /* switch */
   return ret;
 }
@@ -1762,29 +1783,14 @@ static const unsigned char *skippgroup(const unsigned char *string)
   return string;
 }
 
-static char *strdel(char *str,size_t len)
-{
-  size_t length=strlen(str);
-  if (len>length)
-    len=length;
-  memmove(str, str+len, length-len+1);  /* include EOS byte */
-  return str;
-}
-
-static char *strins(char *dest,char *src,size_t srclen)
-{
-  size_t destlen=strlen(dest);
-  assert(srclen<=strlen(src));
-  memmove(dest+srclen, dest, destlen+1);/* include EOS byte */
-  memcpy(dest, src, srclen);
-  return dest;
-}
-
 static int substpattern(unsigned char *line,size_t buffersize,char *pattern,char *substitution)
 {
   int prefixlen;
   const unsigned char *p,*s,*e;
-  unsigned char *args[10];
+  struct {
+    const unsigned char *text;  /* NULL if there is no such parameter */
+    int length;
+  } args[10];
   int match,arg,len,instring;
 
   memset(args,0,sizeof args);
@@ -1816,19 +1822,15 @@ static int substpattern(unsigned char *line,size_t buffersize,char *pattern,char
         while (*e!=*p && *e!='\0' && *e!='\n') {
           if (is_startstring(e))              /* skip strings */
             e=skipstring(e);
-          else if (strchr("({[",*e)!=NULL)    /* skip parenthized groups */
+          else if (*e=='(' || *e=='{' || *e=='[') /* skip parenthized groups */
             e=skippgroup(e);
           if (*e!='\0')
             e++;      /* skip non-alphapetic character (or closing quote of
                        * a string, or the closing parenthesis of a group) */
         } /* while */
         /* store the parameter (overrule any earlier) */
-        free(args[arg]);
-        len=(int)(e-s);
-        args[arg]=(unsigned char*)malloc(len+1);
-        if (args[arg]==NULL)
-          error(103); /* insufficient memory */
-        strlcpy((char*)args[arg],(char*)s,len+1);
+        args[arg].text=s;
+        args[arg].length=(int)(e-s);
         /* character behind the pattern was matched too */
         if (*e==*p) {
           s=e+1;
@@ -1883,8 +1885,8 @@ static int substpattern(unsigned char *line,size_t buffersize,char *pattern,char
       if (*e=='%' && isdigit(*(e+1)) && !instring) {
         arg=*(e+1)-'0';
         assert(arg>=0 && arg<=9);
-        if (args[arg]!=NULL)
-          len+=strlen((char*)args[arg]);
+        if (args[arg].text!=NULL)
+          len+=args[arg].length;
         else
           len+=2;     /* copy '%' plus digit */
         e++;          /* skip %, digit is skipped later */
@@ -1897,35 +1899,36 @@ static int substpattern(unsigned char *line,size_t buffersize,char *pattern,char
     /* check length of the string after substitution */
     if (strlen((char*)line) + len - (int)(s-line) > buffersize) {
       error(75);      /* line too long */
+      match=FALSE;    /* skip the prefix, the same substitution would fail forever */
     } else {
       /* substitute pattern */
+      unsigned char text[sLINEMAX+1];
+      unsigned char *t=text;
       instring=0;
-      strdel((char*)line,(int)(s-line));
-      for (e=(unsigned char*)substitution,s=line; *e!='\0'; e++) {
+      for (e=(unsigned char*)substitution; *e!='\0'; e++) {
         if (*e=='%' && isdigit(*(e+1)) && !instring) {
           arg=*(e+1)-'0';
           assert(arg>=0 && arg<=9);
-          if (args[arg]!=NULL) {
-            strins((char*)s,(char*)args[arg],strlen((char*)args[arg]));
-            s+=strlen((char*)args[arg]);
+          if (args[arg].text!=NULL) {
+            memcpy(t,args[arg].text,args[arg].length);
+            t+=args[arg].length;
           } else {
             error(236); /* parameter does not exist, incorrect #define pattern */
-            strins((char*)s,(char*)e,2);
-            s+=2;
+            *t++=*e;
+            *t++=*(e+1);
           } /* if */
           e++;          /* skip %, digit is skipped later */
         } else {
           if (*e=='"')
             instring=!instring;
-          strins((char*)s,(char*)e,1);
-          s++;
+          *t++=*e;
         } /* if */
       } /* for */
+      assert((int)(t-text)==len);
+      memmove(line+len,s,strlen((char*)s)+1);
+      memcpy(line,text,len);
     } /* if */
   } /* if */
-
-  for (arg=0; arg<10; arg++)
-    free(args[arg]);
 
   return match;
 }
@@ -1956,7 +1959,7 @@ static void substallpatterns(unsigned char *line,int buffersize)
     if (*start=='\0')
       break;            /* abort loop on error */
     /* if matching the operator "defined", skip it plus the symbol behind it */
-    if (strncmp((char*)start,"defined",7)==0 && *(start+7)<=' ') {
+    if (*start=='d' && strncmp((char*)start,"defined",7)==0 && *(start+7)<=' ') {
       start+=7;         /* skip "defined" */
       /* skip white space & parentheses */
       while ((*start<=' ' && *start!='\0') || *start=='(')
@@ -1991,6 +1994,42 @@ static void substallpatterns(unsigned char *line,int buffersize)
 
 #endif
 
+/* Lines that an #if leaves out are read once, to find the directive that ends
+ * them and the messages that they cause. The parameters are the state before the
+ * last directive.
+ */
+static void skiplines(int level,int pos,int line)
+{
+  static int firstline,filenum,messages;
+  srcskip *known;
+
+  if (skipped.src!=NULL && level==skipped.iflevel && iflevel<=level) {
+    if (filenum==fcurrent && messages==errorcalls && pos>skipped.from) {
+      skipped.to=pos;
+      skipped.numlines=line-firstline;
+      insert_srcskip(&skipped);
+    } /* if */
+    skipped.src=NULL;
+  } /* if */
+
+  if (skipped.src!=NULL || !SKIPPING || icomment!=0 || imlstring!=0
+      || sc_listing || sc_makereport || pc_isrecording)
+    return;
+  known=find_srcskip(inpf,iflevel);
+  if (known!=NULL) {
+    srcseek(inpf,known->to);
+    fline+=known->numlines;
+  } else {
+    skipped.src=inpf->src;
+    skipped.from=inpf->pos;
+    skipped.iflevel=iflevel;
+    skipped.ctrlchar=sc_ctrlchar;
+    firstline=fline;
+    filenum=fcurrent;
+    messages=errorcalls;
+  } /* if */
+}
+
 /*  preprocess
  *
  *  Reads a line by readline() into "pline" and performs basic preprocessing:
@@ -2005,11 +2044,14 @@ static void substallpatterns(unsigned char *line,int buffersize)
  */
 SC_FUNC void preprocess(void)
 {
-  int iscommand;
+  int iscommand,level,pos,line;
 
   if (!freading)
     return;
   do {
+    level=iflevel;
+    line=fline;
+    pos= (inpf!=NULL && icomment==0 && imlstring==0) ? inpf->pos : -1;
     readline(pline);
     /* ??? no need for this when reading back from list file (in the second pass) */
     if (stripcomment(pline)==0) {
@@ -2021,6 +2063,8 @@ SC_FUNC void preprocess(void)
     }
     if (iscommand!=CMD_NONE)
       errorset(sRESET,0); /* reset error flag ("panic mode") on empty line or directive */
+    if (iscommand==CMD_IF)
+      skiplines(level,pos,line);
     #if !defined NO_DEFINE
       if (iscommand==CMD_NONE) {
         assert(lptr!=term_expr);
@@ -2042,6 +2086,7 @@ SC_FUNC void preprocess(void)
         pc_writeasm(outf,(char*)pline);
     } /* if */
   } while (iscommand!=CMD_NONE && iscommand!=CMD_TERM && freading); /* enddo */
+  skipped.src=NULL;
 }
 
 static const unsigned char *unpackedstring(const unsigned char *lptr,int *flags)
@@ -2118,8 +2163,8 @@ static const unsigned char *unpackedstring(const unsigned char *lptr,int *flags)
     }
     litadd(litchar(&lptr,*flags | UTF8MODE));  /* litchar() alters "lptr" */
   } /* while */
-    /* keep going if we're still in a multi-line string */
-    if (!(*flags & MULTILINE)) {
+    /* keep going if we're still in a multi-line string (not in a directive) */
+    if (!(*flags & MULTILINE) || preproc_end!=NULL) {
       imlstring=0;
       break;
     }
@@ -2226,8 +2271,8 @@ static const unsigned char *packedstring(const unsigned char *lptr,int *flags)
     } /* if */
     i=(i+sizeof(ucell)-(sCHARBITS/8)) % sizeof(ucell);
   } /* while */
-    /* keep going if we're still in a multi-line string */
-    if (!(*flags & MULTILINE)) {
+    /* keep going if we're still in a multi-line string (not in a directive) */
+    if (!(*flags & MULTILINE) || preproc_end!=NULL) {
       imlstring=0;
       break;
     }
@@ -2295,8 +2340,13 @@ static cell _lexval;
 static char _lexstr[sLINEMAX+1];
 static int _lexnewline;
 
+static short tokfirst[256];     /* by first character, 0 if there is none */
+static short toknext[tLAST-tFIRST+1];
+
 SC_FUNC void lexinit(void)
 {
+  int i;
+
   stkidx=0;             /* index for pushstk() and popstk() */
   iflevel=0;            /* preprocessor: nesting of "#if" is currently 0 */
   skiplevel=0;          /* preprocessor: not currently skipping */
@@ -2304,12 +2354,19 @@ SC_FUNC void lexinit(void)
   imlstring=0;          /* currently not in a multiline string */
   _pushed=FALSE;        /* no token pushed back into lex */
   _lexnewline=FALSE;
+  preproc_end=NULL;
+
+  memset(tokfirst,0,sizeof tokfirst);
+  for (i=tLAST; i>=tFIRST; i--) {
+    short *first=&tokfirst[(unsigned char)*sc_tokens[i-tFIRST]];
+    toknext[i-tFIRST]=*first;
+    *first=(short)i;
+  } /* for */
 }
 
 SC_FUNC int lex(cell *lexvalue,char **lexsym)
 {
   int i,toolong,newline,stringflags;
-  char **tokptr;
   const unsigned char *starttoken;
 
   if (_pushed) {
@@ -2332,7 +2389,9 @@ SC_FUNC int lex(cell *lexvalue,char **lexsym)
   newline= (lptr==pline);       /* does lptr point to start of line buffer */
   while (*lptr<=' ') {          /* delete leading white space */
     iskipwspace=TRUE;
-    if (*lptr=='\0') {
+    if (*lptr=='\0' && preproc_end!=NULL) {
+      lptr=preproc_end;         /* never read past the line of a directive */
+    } else if (*lptr=='\0') {
       preprocess();             /* preprocess resets "lptr" */
       if (!freading)
         return 0;
@@ -2354,40 +2413,27 @@ SC_FUNC int lex(cell *lexvalue,char **lexsym)
         stmtindent++;
   } /* if */
 
-  i=tFIRST;
-  tokptr=sc_tokens;
-  while (i<=tMIDDLE) {  /* match multi-character operators */
-    if (*lptr==**tokptr && match(*tokptr,FALSE)) {
+  /* match multi-character operators, reserved words and compiler directives */
+  for (i=tokfirst[*lptr]; i!=0; i=toknext[i-tFIRST]) {
+    char *token=sc_tokens[i-tFIRST];
+    if (match(token,i>tMIDDLE)) {
       _lextok=i;
+      if (i>tMIDDLE)
+        errorset(sRESET,0); /* reset error flag (clear the "panic mode")*/
       if (pc_docexpr)   /* optionally concatenate to documentation string */
-        insert_autolist(*tokptr);
+        insert_autolist(token);
       if (pc_isrecording)
-        rectok(*tokptr,iskipwspace);
+        rectok(token,iskipwspace);
       return _lextok;
     } /* if */
-    i+=1;
-    tokptr+=1;
-  } /* while */
-  while (i<=tLAST) {    /* match reserved words and compiler directives */
-    if (*lptr==**tokptr && match(*tokptr,TRUE)) {
-      _lextok=i;
-      errorset(sRESET,0); /* reset error flag (clear the "panic mode")*/
-      if (pc_docexpr)   /* optionally concatenate to documentation string */
-        insert_autolist(*tokptr);
-      if (pc_isrecording)
-        rectok(*tokptr,iskipwspace);
-      return _lextok;
-    } /* if */
-    i+=1;
-    tokptr+=1;
-  } /* while */
+  } /* for */
 
   starttoken=lptr;      /* save start pointer (for concatenating to documentation string) */
-  if ((i=number(&_lexval,lptr))!=0) {   /* number */
+  if ((CHRTYPE(*lptr) & CHR_DIGIT)!=0 && (i=number(&_lexval,lptr))!=0) {        /* number */
     _lextok=tNUMBER;
     *lexvalue=_lexval;
     lptr+=i;
-  } else if ((i=ftoi(&_lexval,lptr))!=0) {
+  } else if ((CHRTYPE(*lptr) & CHR_DIGIT)!=0 && (i=ftoi(&_lexval,lptr))!=0) {
     _lextok=tRATIONAL;
     *lexvalue=_lexval;
     lptr+=i;
@@ -2482,7 +2528,8 @@ SC_FUNC int lex(cell *lexvalue,char **lexsym)
     errorset(sRESET,0); /* reset error flag (clear the "panic mode")*/
   } else {
     _lextok=*lptr;      /* if every match fails, return the character */
-    lptr+=1;            /* increase the "lptr" pointer */
+    if (lptr!=preproc_end)      /* the terminator stays, so it is found again */
+      lptr+=1;          /* increase the "lptr" pointer */
   } /* if */
 
   if (pc_docexpr) {     /* optionally concatenate to documentation string */
@@ -2922,7 +2969,7 @@ static cell litchar(const unsigned char **lptr,int flags)
  */
 static int alpha(char c)
 {
-  return (isalpha(c) || c=='_' || c==PUBLIC_CHAR);
+  return (CHRTYPE(c) & CHR_ALPHA)!=0;
 }
 
 /*  alphanum
@@ -2931,7 +2978,7 @@ static int alpha(char c)
  */
 SC_FUNC int alphanum(char c)
 {
-  return (alpha(c) || isdigit(c));
+  return (CHRTYPE(c) & (CHR_ALPHA | CHR_DIGIT))!=0;
 }
 
 /*  ishex
@@ -3061,52 +3108,74 @@ static uint32_t murmurhash2_aligned(const void *key,int len,uint32_t seed)
   #undef MIX
 }
 
-#define namehash(name) \
-        (HASHTABLE_U64)murmurhash2_aligned(name,strlen(name),0)
+#define SYMHASHSIZE     16384
+static symbol *symhash[SYMHASHSIZE];
 
-static void symbol_cache_add(symbol *sym)
+static symbol **symhash_root(const char *name)
 {
-  const HASHTABLE_U64 key=namehash(sym->name);
-  symbol **pcache_sym=(symbol **)hashtable_find(&symbol_cache_ht,key);
-  symbol *cache_sym;
-
-  if (pcache_sym==NULL) {
-    if (hashtable_insert(&symbol_cache_ht,key,&sym)==0)
-      error(103);       /* insufficient memory */
-    return;
-  } /* if */
-  cache_sym=*pcache_sym;
-  *pcache_sym=sym;
-  sym->htnext=cache_sym;
+  return &symhash[murmurhash2_aligned(name,strlen(name),0)%SYMHASHSIZE];
 }
 
-static void symbol_cache_remove(symbol *sym)
+static void symhash_add(symbol *sym)
 {
-  const HASHTABLE_U64 key=namehash(sym->name);
-  symbol **pcache_sym;
-  symbol *cache_sym=NULL;
-  symbol *parent_cache_sym=NULL;
+  symbol **root=symhash_root(sym->name);
 
-  pcache_sym=(symbol **)hashtable_find(&symbol_cache_ht,key);
-  if (pcache_sym!=NULL)
-    cache_sym=*pcache_sym;
-  for ( ;; ) {
-    if (cache_sym==NULL)
-      return;
-    if (cache_sym==sym)
-      break;
-    parent_cache_sym=cache_sym;
-    cache_sym=cache_sym->htnext;
-  } /* for */
+  sym->htnext=*root;
+  *root=sym;
+}
 
-  if (parent_cache_sym==NULL) {
-    if (cache_sym->htnext==NULL)
-      hashtable_remove(&symbol_cache_ht,key);
+static void symhash_remove(symbol *sym)
+{
+  symbol **link=symhash_root(sym->name);
+
+  while (*link!=NULL && *link!=sym)
+    link=&(*link)->htnext;
+  if (*link!=NULL)
+    *link=sym->htnext;
+}
+
+/* The global symbols without the user-defined operators: these get their names
+ * after they are added, so they may be out of order in the list.
+ */
+static symbol **sorted_syms=NULL;
+static int sorted_count=0,sorted_size=0;
+
+static int sorted_lower_bound(const char *name)
+{
+  int low=0,high=sorted_count;
+
+  while (low<high) {
+    int mid=(low+high)/2;
+    if (strcmp(sorted_syms[mid]->name,name)<0)
+      low=mid+1;
     else
-      *pcache_sym=cache_sym->htnext;
-  } else {
-    parent_cache_sym->htnext=cache_sym->htnext;
+      high=mid;
+  } /* while */
+  return low;
+}
+
+static void sorted_insert(int index,symbol *sym)
+{
+  assert(index>=0 && index<=sorted_count);
+  if (sorted_count==sorted_size) {
+    int newsize= (sorted_size==0) ? 4096 : 2*sorted_size;
+    symbol **syms=(symbol **)realloc(sorted_syms,newsize*sizeof(symbol *));
+    if (syms==NULL)
+      error(103);       /* insufficient memory */
+    sorted_syms=syms;
+    sorted_size=newsize;
   } /* if */
+  memmove(&sorted_syms[index+1],&sorted_syms[index],(sorted_count-index)*sizeof(symbol *));
+  sorted_syms[index]=sym;
+  sorted_count++;
+}
+
+SC_FUNC void clear_symbol_indexes(void)
+{
+  free(sorted_syms);
+  sorted_syms=NULL;
+  sorted_count=sorted_size=0;
+  memset(symhash,0,sizeof symhash);
 }
 
 /* The local variable table must be searched backwards, so that the deepest
@@ -3118,19 +3187,26 @@ static void symbol_cache_remove(symbol *sym)
 static symbol *add_symbol(symbol *root,symbol *entry,int sort)
 {
   symbol *newsym;
+  int index=0;
 
-  if (sort)
+  if (sort) {
+    index=sorted_lower_bound(entry->name);
+    if (index>0)
+      root=sorted_syms[index-1];
     while (root->next!=NULL && strcmp(entry->name,root->next->name)>0)
       root=root->next;
+  } /* if */
 
   if ((newsym=(symbol *)malloc(sizeof(symbol)))==NULL)
     error(103);
   memcpy(newsym,entry,sizeof(symbol));
   newsym->next=root->next;
   root->next=newsym;
+  if (sort && alpha(*newsym->name))
+    sorted_insert(index,newsym);
   newsym->htnext=NULL;
   if (newsym->vclass==sGLOBAL)
-    symbol_cache_add(newsym);
+    symhash_add(newsym);
   return newsym;
 }
 
@@ -3175,7 +3251,7 @@ static void free_symbol(symbol *sym)
   free(sym->refer);
   free(sym->documentation);
   if (sym->vclass==sGLOBAL)
-    symbol_cache_remove(sym);
+    symhash_remove(sym);
   free(sym);
 }
 
@@ -3186,6 +3262,17 @@ SC_FUNC void delete_symbol(symbol *root,symbol *sym)
    * in the table pointed at by "root")
    */
   assert(root!=sym);
+  if (root==&glbtab && alpha(*sym->name)) {
+    int index=sorted_lower_bound(sym->name);
+    while (sorted_syms[index]!=sym) {
+      index++;
+      assert(index<sorted_count);
+    } /* while */
+    if (index>0)
+      root=sorted_syms[index-1];
+    sorted_count--;
+    memmove(&sorted_syms[index],&sorted_syms[index+1],(sorted_count-index)*sizeof(symbol *));
+  } /* if */
   while (root->next!=sym) {
     root=root->next;
     assert(root!=NULL);
@@ -3201,6 +3288,11 @@ SC_FUNC void delete_symbols(symbol *root,int level,int delete_labels,int delete_
   symbol *sym,*parent_sym;
   constvalue *stateptr;
   int mustdelete;
+  const int is_global=(root==&glbtab);
+
+  assert(!is_global || level==0);
+  if (is_global)
+    sorted_count=0;     /* the symbols that stay are added again */
 
   /* erase only the symbols with a deeper nesting level than the
    * specified nesting level */
@@ -3293,9 +3385,38 @@ SC_FUNC void delete_symbols(symbol *root,int level,int delete_labels,int delete_
        */
       if (sym->ident==iFUNCTN && !alpha(*sym->name))
         sym->usage &= ~uPROTOTYPED;
+      if (is_global && alpha(*sym->name))
+        sorted_syms[sorted_count++]=sym;
       root=sym;                 /* skip the symbol */
     } /* if */
   } /* while */
+}
+
+/* Other symbols may refer to "oldsym", so it is kept with the contents of
+ * "newsym", which is freed.
+ */
+SC_FUNC symbol *replace_symbol(symbol *root,symbol *oldsym,symbol *newsym)
+{
+  symbol *prev;
+  symbol old;
+
+  assert(oldsym!=newsym && oldsym->vclass==sGLOBAL && newsym->vclass==sGLOBAL);
+  symhash_remove(oldsym);
+  symhash_remove(newsym);
+
+  for (prev=root; prev->next!=oldsym; prev=prev->next)
+    assert(prev->next!=NULL);
+  prev->next=oldsym->next;
+  for (prev=root; prev->next!=newsym; prev=prev->next)
+    assert(prev->next!=NULL);
+  prev->next=oldsym;
+
+  old=*oldsym;
+  *oldsym=*newsym;
+  *newsym=old;
+  free_symbol(newsym);
+  symhash_add(oldsym);
+  return oldsym;
 }
 
 SC_FUNC void rename_symbol(symbol *sym,const char *newname)
@@ -3303,10 +3424,10 @@ SC_FUNC void rename_symbol(symbol *sym,const char *newname)
   const int isglobal=(sym->vclass==sGLOBAL);
 
   if (isglobal)
-    symbol_cache_remove(sym);
+    symhash_remove(sym);
   strcpy(sym->name,newname);
   if (isglobal)
-    symbol_cache_add(sym);
+    symhash_add(sym);
 }
 
 static symbol *find_symbol(const symbol *root,const char *name,int fnumber,int automaton,int *cmptag)
@@ -3316,13 +3437,11 @@ static symbol *find_symbol(const symbol *root,const char *name,int fnumber,int a
   int count=0;
   const int is_global=(root==&glbtab);
 
-  if (is_global) {
-    symbol **pcache_sym=(symbol **)hashtable_find(&symbol_cache_ht,namehash(name));
-    sym=(pcache_sym!=NULL) ? *pcache_sym : NULL;
-  } /* if */
+  if (is_global)
+    sym=*symhash_root(name);
 
   while (sym!=NULL) {
-    if ( (is_global || strcmp(name,sym->name)==0)           /* check name */
+    if ( strcmp(name,sym->name)==0                          /* check name (different names may share a hash) */
         && (sym->parent==NULL || sym->ident==iCONSTEXPR)    /* sub-types (hierarchical types) are skipped, except for enum fields */
         && (sym->fnumber<0 || sym->fnumber==fnumber))       /* check file number for scope */
     {
