@@ -34,7 +34,6 @@
  */
 SC_VDEFINE symbol loctab;                   /* local symbol table */
 SC_VDEFINE symbol glbtab;                   /* global symbol table */
-SC_VDEFINE struct hashtable_t symbol_cache_ht;
 SC_VDEFINE cell *litq;                      /* the literal queue */
 SC_VDEFINE unsigned char pline[sLINEMAX+1]; /* the line read from the input file */
 SC_VDEFINE const unsigned char *lptr;       /* points to the current position in "pline" */
@@ -61,6 +60,7 @@ SC_VDEFINE cell code_idx=0;                 /* number of bytes with generated co
 SC_VDEFINE int ntv_funcid= 0;               /* incremental number of native function */
 SC_VDEFINE int errnum=0;                    /* number of errors */
 SC_VDEFINE int warnnum=0;                   /* number of warnings */
+SC_VDEFINE int errorcalls=0;
 SC_VDEFINE int sc_debug=sCHKBOUNDS;         /* by default: bounds checking+assertions */
 SC_VDEFINE int sc_packstr= FALSE;           /* strings are packed by default? */
 SC_VDEFINE int sc_asmfile= FALSE;           /* create .ASM file? */
@@ -129,8 +129,8 @@ SC_VDEFINE char *sc_tokens[] = {
 SC_VDEFINE constvalue_root sc_automaton_tab = { NULL, NULL}; /* automaton table */
 SC_VDEFINE constvalue_root sc_state_tab = { NULL, NULL};   /* state table */
 
-SC_VDEFINE FILE *inpf    = NULL;   /* file read from (source or include) */
-SC_VDEFINE FILE *inpf_org= NULL;   /* main source file */
+SC_VDEFINE srcfile *inpf    = NULL;/* file read from (source or include) */
+SC_VDEFINE srcfile *inpf_org= NULL;/* main source file */
 SC_VDEFINE FILE *outf    = NULL;   /* (intermediate) text file written to */
 
 SC_VDEFINE jmp_buf errbuf;

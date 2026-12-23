@@ -36,24 +36,36 @@
 #if defined LINUX || defined __FreeBSD__ || defined __OpenBSD__
   #include <sclinux.h>
 #elif defined _MSC_VER && defined _WIN32
-  #define stricmp _stricmp
+  #define strnicmp _strnicmp
 #endif
 
 
 static void append_dbginfo(FILE *fout);
 
 
-typedef cell (SC_FASTCALL *OPCODE_PROC)(FILE *fbin,char *params,cell opcode);
+typedef void (SC_FASTCALL *OPCODE_PROC)(char *params,cell opcode);
 
 typedef struct {
   cell opcode;
   char *name;
-  int segment;          /* sIN_CSEG=parse in cseg, sIN_DSEG=parse in dseg */
+  int segment;
   OPCODE_PROC func;
 } OPCODE;
 
-static cell codeindex;  /* similar to "code_idx" */
-static cell *lbltab;    /* label table */
+typedef struct s_cellrun {
+  ucell value;
+  int count;
+} cellrun;
+
+/* a cell that refers to a label holds its number until all code is read */
+static ucell *codetab;
+static int codecells,codesize;
+static int *labelrefs;  /* indices in "codetab" */
+static int numlabelrefs,labelrefsize;
+static cellrun *datatab;
+static int dataruns,datasize;
+static ucell *lbltab;   /* label table */
+
 static int writeerror;
 static int longest_name=0; /* so the nametable is never too big */
 static int bytes_in, bytes_out;
@@ -97,7 +109,34 @@ static ucell hex2long(const char *s,char **n)
   return (ucell)result;
 }
 
-static ucell getparam(const char *s,char **n)
+static void *growtable(void *table,int *size,size_t itemsize)
+{
+  *size= (*size==0) ? 4096 : 2*(*size);
+  table=realloc(table,*size*itemsize);
+  if (table==NULL)
+    error(103);         /* insufficient memory */
+  return table;
+}
+
+static void code_cell(ucell value)
+{
+  if (codecells>=codesize)
+    codetab=(ucell *)growtable(codetab,&codesize,sizeof *codetab);
+  codetab[codecells++]=value;
+}
+
+static void code_label(const char *s)
+{
+  int label=(int)hex2long(s,NULL);
+
+  assert(label>=0 && label<sc_labnum);
+  if (numlabelrefs>=labelrefsize)
+    labelrefs=(int *)growtable(labelrefs,&labelrefsize,sizeof *labelrefs);
+  labelrefs[numlabelrefs++]=codecells;
+  code_cell(label);
+}
+
+static char *code_param(char *s)
 {
   int i;
   ucell result=0;
@@ -105,7 +144,10 @@ static ucell getparam(const char *s,char **n)
   symbol *sym;
 
   if (s[0]=='.') {
-    /* this is a function, find it in the global symbol table */
+    /* this is a function, find it in the global symbol table; note that the
+     * correct file number must already have been set (in order for static
+     * globals to be found)
+     */
     for (i=0; !isspace(*(++s)); i++) {
       assert(*s!='\0');
       assert(i<sNAMEMAX);
@@ -118,22 +160,27 @@ static ucell getparam(const char *s,char **n)
     assert(sym->vclass==sGLOBAL);
     result=sym->addr;
   } else if (s[0]=='l' && s[1]=='.') {
-    /* this is a label */
-    i=(int)hex2long(s+2,NULL);
-    assert(i>=0 && i<sc_labnum);
-    assert(lbltab!=NULL);
-    result=lbltab[i];
+    code_label(s+2);
+    return s;
   } else {
     for ( ;; ) {
-      result+=hex2long(s,(char**)&s);
+      result+=hex2long(s,&s);
       if (*s!='+')
         break;
       s++;
     } /* for */
   } /* if */
-  if (n!=NULL)
-    *n=(char*)s;
-  return result;
+  code_cell(result);
+  return s;
+}
+
+static void data_cells(ucell value,int count)
+{
+  if (dataruns>=datasize)
+    datatab=(cellrun *)growtable(datatab,&datasize,sizeof *datatab);
+  datatab[dataruns].value=value;
+  datatab[dataruns].count=count;
+  dataruns++;
 }
 
 #if BYTE_ORDER==BIG_ENDIAN
@@ -204,9 +251,14 @@ static uint64_t *align64(uint64_t *v)
   #define aligncell(v)  (v)
 #endif
 
+static int iswhitespace(char c)
+{
+  return c==' ' || (c>='\t' && c<='\r');
+}
+
 static char *skipwhitespace(char *str)
 {
-  while (isspace(*str))
+  while (iswhitespace(*str))
     str++;
   return str;
 }
@@ -221,315 +273,155 @@ static char *stripcomment(char *str)
   return str;
 }
 
-static char *stripwhitespace(char *str)
+#if PAWN_CELL_SIZE == 16
+  #define ENC_MAX   3   /* a 16-bit cell is encoded in max. 3 bytes */
+#elif PAWN_CELL_SIZE == 32
+  #define ENC_MAX   5   /* a 32-bit cell is encoded in max. 5 bytes */
+#elif PAWN_CELL_SIZE == 64
+  #define ENC_MAX   10  /* a 64-bit cell is encoded in max. 10 bytes */
+#endif
+
+/* the fewest groups of 7 bits that keep the sign, highest first; the high bit is
+ * set in every byte except the last
+ */
+static int encode_cell(ucell c,unsigned char *bytes)
 {
-  if (*str!='\0') {
-    size_t len = strlen(str);
-    size_t i;
-    for (i=len; i>=1; i--) {
-      if (!isspace(str[i-1])) {
-        str[i]='\0';
-        break;
-      }
-    }
-  }
-  return str;
-}
+  int i,len;
 
-static unsigned char *encode_cell(ucell c,int *len)
-{
-  #if PAWN_CELL_SIZE == 16
-    #define ENC_MAX   3     /* a 16-bit cell is encoded in max. 3 bytes */
-    #define ENC_MASK  0x03  /* after 2x7 bits, 2 bits remain to make 16 bits */
-  #elif PAWN_CELL_SIZE == 32
-    #define ENC_MAX   5     /* a 32-bit cell is encoded in max. 5 bytes */
-    #define ENC_MASK  0x0f  /* after 4x7 bits, 4 bits remain to make 32 bits */
-  #elif PAWN_CELL_SIZE == 64
-    #define ENC_MAX   10    /* a 32-bit cell is encoded in max. 10 bytes */
-    #define ENC_MASK  0x01  /* after 9x7 bits, 1 bit remains to make 64 bits */
-  #endif
-
-  static unsigned char buffer[ENC_MAX];
-  unsigned char *ptr;
-  int index;
-
-  assert(len!=NULL);
-  index=ENC_MAX-1;
-  do {
-    buffer[index--]=(unsigned char)(c & 0x7f);  /* store 7 bits */
+  for (len=1; len<ENC_MAX && (ucell)(c+((ucell)1<<(7*len-1)))>=(ucell)1<<(7*len); len++)
+    /* nothing */;
+  for (i=len-1; i>=0; i--) {
+    bytes[i]=(unsigned char)((c & 0x7f) | 0x80);
     c>>=7;
-  } while (index>=0);
-  /* skip leading zeros */
-  while (index<ENC_MAX-2 && buffer[index+1]==0 && (buffer[index+2] & 0x40)==0)
-    index++;
-  /* skip leading -1s */
-  if (index==-1 && buffer[index+1]==ENC_MASK && (buffer[index+2] & 0x40)!=0)
-    index++;
-  while (index<ENC_MAX-2 && buffer[index+1]==0x7f && (buffer[index+2] & 0x40)!=0)
-    index++;
-  assert(index<ENC_MAX-1);
-  ++index;
-  *len=ENC_MAX-index;
-  ptr=&buffer[index];
-  while (index<ENC_MAX-1)
-    buffer[index++] |= 0x80;
-  return ptr;
+  } /* for */
+  bytes[len-1]&=0x7f;
+  return len;
 }
 
-static void write_encoded(FILE *fbin,ucell *c,int num)
+static unsigned char encbuf[4096];
+static int encbytes;
+
+static void flush_encoded(FILE *fbin)
 {
-  int len;
-  unsigned char *bytes;
+  if (encbytes>0)
+    writeerror |= !pc_writebin(fbin,encbuf,encbytes);
+  encbytes=0;
+}
+
+static void write_encoded(FILE *fbin,ucell c,int num)
+{
+  int i,len;
+  unsigned char bytes[ENC_MAX];
 
   assert(fbin!=NULL);
-  while (num-->0) {
-    if (sc_compress) {
-      bytes=encode_cell(*c,&len);
-      assert(len>0);
-      writeerror |= !pc_writebin(fbin,bytes,len);
-      bytes_out+=len;
-      bytes_in+=sizeof *c;
-      assert_static(AMX_COMPACTMARGIN>2);
-      if (bytes_out-bytes_in>=AMX_COMPACTMARGIN-2)
-        longjmp(compact_err,1);
-    } else {
-      assert((pc_lengthbin(fbin) % sizeof(cell)) == 0);
-      writeerror |= !pc_writebin(fbin,aligncell(c),sizeof *c);
-    } /* if */
-    c++;
-  } /* while */
-}
-
-static void write_encoded_n(FILE *fbin,ucell c,int num)
-{
-  int len;
-  unsigned char *bytes;
-
-  assert(fbin != NULL);
   if (sc_compress) {
-    bytes=encode_cell(c,&len);
-    assert(len>0);
-    bytes_in += num*sizeof c;
-    bytes_out += num*len;
+    len=encode_cell(c,bytes);
+    bytes_out+=num*len;
+    bytes_in+=num*sizeof c;
     assert_static(AMX_COMPACTMARGIN>2);
     if (bytes_out-bytes_in>=AMX_COMPACTMARGIN-2)
       longjmp(compact_err,1);
-    while (num-->0)
-      writeerror |= !pc_writebin(fbin,bytes,len);
   } else {
     (void)aligncell(&c);
-    while (num-->0) {
-      assert((pc_lengthbin(fbin) % sizeof(cell)) == 0);
-      writeerror |= !pc_writebin(fbin,&c,sizeof c);
-    } /* while */
+    len=sizeof c;
+    memcpy(bytes,&c,len);
   } /* if */
+  while (num-->0) {
+    if (encbytes+len>arraysize(encbuf))
+      flush_encoded(fbin);
+    for (i=0; i<len; i++)
+      encbuf[encbytes++]=bytes[i];
+  } /* while */
 }
 
 #if defined __BORLANDC__ || defined __WATCOMC__
   #pragma argsused
 #endif
-static cell SC_FASTCALL noop(FILE *fbin,char *params,cell opcode)
+static void SC_FASTCALL noop(char *params,cell opcode)
 {
-  return 0;
 }
 
 #if defined __BORLANDC__ || defined __WATCOMC__
   #pragma argsused
 #endif
-static cell SC_FASTCALL set_currentfile(FILE *fbin,char *params,cell opcode)
+static void SC_FASTCALL set_currentfile(char *params,cell opcode)
 {
-  fcurrent=(short)getparam(params,NULL);
-  return 0;
+  fcurrent=(short)hex2long(params,NULL);
 }
 
 #if defined __BORLANDC__ || defined __WATCOMC__
   #pragma argsused
 #endif
-static cell SC_FASTCALL parm0(FILE *fbin,char *params,cell opcode)
+static void SC_FASTCALL parm0(char *params,cell opcode)
 {
-  if (fbin!=NULL)
-    write_encoded(fbin,(ucell*)&opcode,1);
-  return opcodes(1);
+  code_cell(opcode);
 }
 
-static cell SC_FASTCALL parm1(FILE *fbin,char *params,cell opcode)
+static void SC_FASTCALL parm1(char *params,cell opcode)
 {
-  ucell p=getparam(params,NULL);
-  if (fbin!=NULL) {
-    write_encoded(fbin,(ucell*)&opcode,1);
-    write_encoded(fbin,&p,1);
-  } /* if */
-  return opcodes(1)+opargs(1);
+  code_cell(opcode);
+  code_param(params);
 }
 
-static cell SC_FASTCALL parm2(FILE *fbin,char *params,cell opcode)
+static void SC_FASTCALL parm2(char *params,cell opcode)
 {
-  ucell p1=getparam(params,&params);
-  ucell p2=getparam(params,NULL);
-  if (fbin!=NULL) {
-    write_encoded(fbin,(ucell*)&opcode,1);
-    write_encoded(fbin,&p1,1);
-    write_encoded(fbin,&p2,1);
-  } /* if */
-  return opcodes(1)+opargs(2);
+  code_cell(opcode);
+  code_param(code_param(params));
 }
 
-static cell SC_FASTCALL parm3(FILE *fbin,char *params,cell opcode)
+static void SC_FASTCALL parm3(char *params,cell opcode)
 {
-  ucell p1=getparam(params,&params);
-  ucell p2=getparam(params,&params);
-  ucell p3=getparam(params,NULL);
-  if (fbin!=NULL) {
-    write_encoded(fbin,(ucell*)&opcode,1);
-    write_encoded(fbin,&p1,1);
-    write_encoded(fbin,&p2,1);
-    write_encoded(fbin,&p3,1);
-  } /* if */
-  return opcodes(1)+opargs(3);
+  code_cell(opcode);
+  code_param(code_param(code_param(params)));
 }
 
-static cell SC_FASTCALL parm4(FILE *fbin,char *params,cell opcode)
+static void SC_FASTCALL parm4(char *params,cell opcode)
 {
-  ucell p1=getparam(params,&params);
-  ucell p2=getparam(params,&params);
-  ucell p3=getparam(params,&params);
-  ucell p4=getparam(params,NULL);
-  if (fbin!=NULL) {
-    write_encoded(fbin,(ucell*)&opcode,1);
-    write_encoded(fbin,&p1,1);
-    write_encoded(fbin,&p2,1);
-    write_encoded(fbin,&p3,1);
-    write_encoded(fbin,&p4,1);
-  } /* if */
-  return opcodes(1)+opargs(4);
+  code_cell(opcode);
+  code_param(code_param(code_param(code_param(params))));
 }
 
-static cell SC_FASTCALL parm5(FILE *fbin,char *params,cell opcode)
+static void SC_FASTCALL parm5(char *params,cell opcode)
 {
-  ucell p1=getparam(params,&params);
-  ucell p2=getparam(params,&params);
-  ucell p3=getparam(params,&params);
-  ucell p4=getparam(params,&params);
-  ucell p5=getparam(params,NULL);
-  if (fbin!=NULL) {
-    write_encoded(fbin,(ucell*)&opcode,1);
-    write_encoded(fbin,&p1,1);
-    write_encoded(fbin,&p2,1);
-    write_encoded(fbin,&p3,1);
-    write_encoded(fbin,&p4,1);
-    write_encoded(fbin,&p5,1);
-  } /* if */
-  return opcodes(1)+opargs(5);
+  code_cell(opcode);
+  code_param(code_param(code_param(code_param(code_param(params)))));
 }
 
 #if defined __BORLANDC__ || defined __WATCOMC__
   #pragma argsused
 #endif
-static cell SC_FASTCALL do_dump(FILE *fbin,char *params,cell opcode)
+static void SC_FASTCALL do_dump(char *params,cell opcode)
 {
-  ucell p;
-  int num=0;
-
   while (*params!='\0') {
-    p=hex2long(params,&params);
-    if (fbin!=NULL)
-      write_encoded(fbin,&p,1);
-    num++;
+    data_cells(hex2long(params,&params),1);
     while (isspace(*params))
       params++;
   } /* while */
-  return num*sizeof(cell);
-}
-
-static cell SC_FASTCALL do_dumpn(FILE *fbin,char *params,cell opcode)
-{
-  ucell value;
-  int num;
-
-  value=hex2long(params,&params);
-  num=(int)hex2long(params,NULL);
-  if (fbin!=NULL)
-    write_encoded_n(fbin,value,num);
-  return num*sizeof(cell);
-}
-
-static cell SC_FASTCALL do_call(FILE *fbin,char *params,cell opcode)
-{
-  char name[sNAMEMAX+2]; /* +1 for a possible leading dot */
-  int i;
-  symbol *sym;
-  ucell p;
-
-  for (i=0; !isspace(*params); i++,params++) {
-    assert(*params!='\0');
-    assert(i<sNAMEMAX+1);
-    name[i]=*params;
-  } /* for */
-  name[i]='\0';
-
-  if (name[0]=='l' && name[1]=='.') {
-    /* this is a label, not a function symbol */
-    i=(int)hex2long(name+2,NULL);
-    assert(i>=0 && i<sc_labnum);
-    if (fbin!=NULL) {
-      assert(lbltab!=NULL);
-      p=lbltab[i];
-    } /* if */
-  } else {
-    /* look up the function address; note that the correct file number must
-     * already have been set (in order for static globals to be found).
-     */
-    assert(name[0]=='.');
-    sym=findglb(name+1,sGLOBAL);
-    assert(sym!=NULL);
-    assert(sym->ident==iFUNCTN || sym->ident==iREFFUNC);
-    assert(sym->vclass==sGLOBAL);
-    p=sym->addr;
-  } /* if */
-
-  if (fbin!=NULL) {
-    write_encoded(fbin,(ucell*)&opcode,1);
-    write_encoded(fbin,&p,1);
-  } /* if */
-  return opcodes(1)+opargs(1);
-}
-
-static cell SC_FASTCALL do_jump(FILE *fbin,char *params,cell opcode)
-{
-  int i;
-  ucell p;
-
-  i=(int)hex2long(params,NULL);
-  assert(i>=0 && i<sc_labnum);
-
-  if (fbin!=NULL) {
-    assert(lbltab!=NULL);
-    p=lbltab[i];
-    write_encoded(fbin,(ucell*)&opcode,1);
-    write_encoded(fbin,&p,1);
-  } /* if */
-  return opcodes(1)+opargs(1);
 }
 
 #if defined __BORLANDC__ || defined __WATCOMC__
   #pragma argsused
 #endif
-static cell SC_FASTCALL do_case(FILE *fbin,char *params,cell opcode)
+static void SC_FASTCALL do_dumpn(char *params,cell opcode)
 {
-  int i;
-  ucell p,v;
+  ucell value=hex2long(params,&params);
 
-  v=hex2long(params,&params);
-  i=(int)hex2long(params,NULL);
-  assert(i>=0 && i<sc_labnum);
+  data_cells(value,(int)hex2long(params,NULL));
+}
 
-  if (fbin!=NULL) {
-    assert(lbltab!=NULL);
-    p=lbltab[i];
-    write_encoded(fbin,&v,1);
-    write_encoded(fbin,&p,1);
-  } /* if */
-  return opcodes(0)+opargs(2);
+static void SC_FASTCALL do_jump(char *params,cell opcode)
+{
+  code_cell(opcode);
+  code_label(params);
+}
+
+#if defined __BORLANDC__ || defined __WATCOMC__
+  #pragma argsused
+#endif
+static void SC_FASTCALL do_case(char *params,cell opcode)
+{
+  code_cell(hex2long(params,&params));
+  code_label(params);
 }
 
 static OPCODE opcodelist[] = {
@@ -545,7 +437,7 @@ static OPCODE opcodelist[] = {
   { 81, "and",        sIN_CSEG, parm0 },
   {121, "bounds",     sIN_CSEG, parm1 },
   {137, "break",      sIN_CSEG, parm0 },  /* version 8 */
-  { 49, "call",       sIN_CSEG, do_call },
+  { 49, "call",       sIN_CSEG, parm1 },
   { 50, "call.pri",   sIN_CSEG, parm0 },
   {  0, "case",       sIN_CSEG, do_case },
   {130, "casetbl",    sIN_CSEG, parm0 },  /* version 1 */
@@ -555,7 +447,7 @@ static OPCODE opcodelist[] = {
   { 12, "const.alt",  sIN_CSEG, parm1 },
   { 11, "const.pri",  sIN_CSEG, parm1 },
   {157, "const.s",    sIN_CSEG, parm2 },  /* version 9 */
-  {  0, "data",       sIN_DSEG, set_currentfile },
+  {  0, "data",       sIN_DSEG, noop },
   {114, "dec",        sIN_CSEG, parm1 },
   {113, "dec.alt",    sIN_CSEG, parm0 },
   {116, "dec.i",      sIN_CSEG, parm0 },
@@ -701,40 +593,42 @@ static OPCODE opcodelist[] = {
   { 92, "zero.s",     sIN_CSEG, parm1 },
 };
 
-static int findopcode(char *instr,int maxlen)
+static short ophash[1024];      /* 0 for a free place */
+
+/* the assembler is case insensitive to instructions (but not to symbols) */
+static int opcode_place(const char *instr,int len)
 {
-  int low,high,mid,cmp;
-  char str[MAX_INSTR_LEN];
+  unsigned int place=0;
+  int i;
 
-  if (maxlen>=MAX_INSTR_LEN)
-    return 0;
-  strlcpy(str,instr,maxlen+1);
-  /* look up the instruction with a binary search
-   * the assembler is case insensitive to instructions (but case sensitive
-   * to symbols)
-   */
-  low=1;                /* entry 0 is reserved (for "not found") */
-  high=arraysize(opcodelist)-1;
-  while (low<high) {
-    mid=(low+high)/2;
-    assert(opcodelist[mid].name!=NULL);
-    cmp=stricmp(str,opcodelist[mid].name);
-    if (cmp>0)
-      low=mid+1;
-    else
-      high=mid;
-  } /* while */
+  for (i=0; i<len; i++)
+    place=37*place+(instr[i] | 0x20);
+  place%=arraysize(ophash);
+  while ((i=ophash[place])!=0
+         && ((strncmp(opcodelist[i].name,instr,len)!=0 && strnicmp(opcodelist[i].name,instr,len)!=0)
+             || opcodelist[i].name[len]!='\0'))
+    place=(place+1)%arraysize(ophash);
+  return place;
+}
 
-  assert(low==high);
-  if (stricmp(str,opcodelist[low].name)==0)
-    return low;         /* found */
-  return 0;             /* not found, return special index */
+static void set_stub(char *header,long table,int index,ucell address,const char *name,long *nameofs)
+{
+  AMX_FUNCSTUBNT func;
+
+  func.address=address;
+  func.nameofs=*nameofs;
+  #if BYTE_ORDER==BIG_ENDIAN
+    align32(&func.address);
+    align32(&func.nameofs);
+  #endif
+  memcpy(header+table+index*sizeof func,&func,sizeof func);
+  strcpy(header+*nameofs,name);
+  *nameofs+=strlen(name)+1;
 }
 
 SC_FUNC int assemble(FILE *fout,FILE *fin)
 {
   AMX_HEADER hdr;
-  AMX_FUNCSTUBNT func;
   int numpublics,numnatives,numlibraries,numpubvars,numtags,padding;
   long nametablesize,nameofs;
   #if PAWN_CELL_SIZE > 32
@@ -743,12 +637,12 @@ SC_FUNC int assemble(FILE *fout,FILE *fin)
     char line[256];
   #endif
   char *instr,*params;
-  int i,pass,size;
+  int i,size;
   int16_t count;
   symbol *sym, **nativelist;
   constvalue *constptr;
   cell mainaddr;
-  char nullchar;
+  char *header;
 
   /* if compression failed, restart the assembly with compaction switched off */
   if (setjmp(compact_err)!=0) {
@@ -757,17 +651,6 @@ SC_FUNC int assemble(FILE *fout,FILE *fin)
     pc_resetbin(fout,0);
     error(232);           /* disabled compact encoding */
   } /* if */
-
-  #if !defined NDEBUG
-    /* verify that the opcode list is sorted (skip entry 1; it is reserved
-     * for a non-existent opcode)
-     */
-    assert(opcodelist[1].name!=NULL);
-    for (i=2; i<arraysize(opcodelist); i++) {
-      assert(opcodelist[i].name!=NULL);
-      assert(stricmp(opcodelist[i].name,opcodelist[i-1].name)>0);
-    } /* for */
-  #endif
 
   writeerror=FALSE;
   nametablesize=sizeof(int16_t);
@@ -870,12 +753,10 @@ SC_FUNC int assemble(FILE *fout,FILE *fin)
   hdr.stp=hdr.hea + pc_stksize*sizeof(cell);
   hdr.cip=mainaddr;
   hdr.size=hdr.hea; /* preset, this is incorrect in case of compressed output */
-  pc_writebin(fout,&hdr,sizeof hdr);
 
-  /* dump zeros up to the rest of the header, so that we can easily "seek" */
-  nullchar='\0';
-  for (nameofs=sizeof hdr; nameofs<hdr.cod; nameofs++)
-    pc_writebin(fout,&nullchar,1);
+  if ((header=(char *)calloc(hdr.cod,1))==NULL)
+    error(103);                 /* insufficient memory */
+  memcpy(header,&hdr,sizeof hdr);
   nameofs=hdr.nametable+sizeof(int16_t);
 
   /* write the public functions table */
@@ -885,18 +766,7 @@ SC_FUNC int assemble(FILE *fout,FILE *fin)
         && (sym->usage & uPUBLIC)!=0 && (sym->usage & uDEFINE)!=0)
     {
       assert(sym->vclass==sGLOBAL);
-      func.address=sym->addr;
-      func.nameofs=nameofs;
-      #if BYTE_ORDER==BIG_ENDIAN
-        align32(&func.address);
-        align32(&func.nameofs);
-      #endif
-      pc_resetbin(fout,hdr.publics+count*sizeof(AMX_FUNCSTUBNT));
-      pc_writebin(fout,&func,sizeof func);
-      pc_resetbin(fout,nameofs);
-      pc_writebin(fout,sym->name,strlen(sym->name)+1);
-      nameofs+=strlen(sym->name)+1;
-      count++;
+      set_stub(header,hdr.publics,count++,sym->addr,sym->name,&nameofs);
     } /* if */
   } /* for */
 
@@ -934,18 +804,7 @@ SC_FUNC int assemble(FILE *fout,FILE *fin)
         strcpy(alias,sym->name);
       } /* if */
       assert(sym->vclass==sGLOBAL);
-      func.address=0;
-      func.nameofs=nameofs;
-      #if BYTE_ORDER==BIG_ENDIAN
-        align32(&func.address);
-        align32(&func.nameofs);
-      #endif
-      pc_resetbin(fout,hdr.natives+count*sizeof(AMX_FUNCSTUBNT));
-      pc_writebin(fout,&func,sizeof func);
-      pc_resetbin(fout,nameofs);
-      pc_writebin(fout,alias,strlen(alias)+1);
-      nameofs+=strlen(alias)+1;
-      count++;
+      set_stub(header,hdr.natives,count++,0,alias,&nameofs);
     } /* for */
     free(nativelist);
   } /* if */
@@ -956,18 +815,7 @@ SC_FUNC int assemble(FILE *fout,FILE *fin)
     for (constptr=libname_tab.first; constptr!=NULL; constptr=constptr->next) {
       if (constptr->value>0) {
         assert(!strempty(constptr->name));
-        func.address=0;
-        func.nameofs=nameofs;
-        #if BYTE_ORDER==BIG_ENDIAN
-          align32(&func.address);
-          align32(&func.nameofs);
-        #endif
-        pc_resetbin(fout,hdr.libraries+count*sizeof(AMX_FUNCSTUBNT));
-        pc_writebin(fout,&func,sizeof func);
-        pc_resetbin(fout,nameofs);
-        pc_writebin(fout,constptr->name,strlen(constptr->name)+1);
-        nameofs+=strlen(constptr->name)+1;
-        count++;
+        set_stub(header,hdr.libraries,count++,0,constptr->name,&nameofs);
       } /* if */
     } /* for */
   } /* if */
@@ -980,18 +828,7 @@ SC_FUNC int assemble(FILE *fout,FILE *fin)
         continue;
       assert((sym->usage & uDEFINE)!=0);
       assert(sym->vclass==sGLOBAL);
-      func.address=sym->addr;
-      func.nameofs=nameofs;
-      #if BYTE_ORDER==BIG_ENDIAN
-        align32(&func.address);
-        align32(&func.nameofs);
-      #endif
-      pc_resetbin(fout,hdr.pubvars+count*sizeof(AMX_FUNCSTUBNT));
-      pc_writebin(fout,&func,sizeof func);
-      pc_resetbin(fout,nameofs);
-      pc_writebin(fout,sym->name,strlen(sym->name)+1);
-      nameofs+=strlen(sym->name)+1;
-      count++;
+      set_stub(header,hdr.pubvars,count++,sym->addr,sym->name,&nameofs);
     } /* if */
   } /* for */
 
@@ -1000,107 +837,77 @@ SC_FUNC int assemble(FILE *fout,FILE *fin)
   for (constptr=tagname_tab.first; constptr!=NULL; constptr=constptr->next) {
     if ((constptr->value & PUBLICTAG)!=0) {
       assert(!strempty(constptr->name));
-      func.address=constptr->value & TAGMASK;
-      func.nameofs=nameofs;
-      #if BYTE_ORDER==BIG_ENDIAN
-        align32(&func.address);
-        align32(&func.nameofs);
-      #endif
-      pc_resetbin(fout,hdr.tags+count*sizeof(AMX_FUNCSTUBNT));
-      pc_writebin(fout,&func,sizeof func);
-      pc_resetbin(fout,nameofs);
-      pc_writebin(fout,constptr->name,strlen(constptr->name)+1);
-      nameofs+=strlen(constptr->name)+1;
-      count++;
+      set_stub(header,hdr.tags,count++,constptr->value & TAGMASK,constptr->name,&nameofs);
     } /* if */
   } /* for */
 
   /* write the "maximum name length" field in the name table */
   assert(nameofs==hdr.nametable+nametablesize);
-  pc_resetbin(fout,hdr.nametable);
   count=longest_name;
   #if BYTE_ORDER==BIG_ENDIAN
     align16(&count);
   #endif
-  pc_writebin(fout,&count,sizeof count);
-  pc_resetbin(fout,hdr.cod);
+  memcpy(header+hdr.nametable,&count,sizeof count);
+  writeerror |= !pc_writebin(fout,header,hdr.cod);
+  free(header);
 
-  /* First pass: relocate all labels */
-  /* This pass is necessary because the code addresses of labels is only known
-   * after the peephole optimization flag. Labels can occur inside expressions
-   * (e.g. the conditional operator), which are optimized.
+  /* the addresses of the labels are only known after the peephole optimization,
+   * so they are filled in when all code is read
    */
-  lbltab=NULL;
-  if (sc_labnum>0) {
-    /* only very short programs have zero labels; no first pass is needed
-     * if there are no labels */
-    lbltab=(cell *)malloc(sc_labnum*sizeof(cell));
-    if (lbltab==NULL)
-      error(103);               /* insufficient memory */
-    codeindex=0;
-    pc_resetasm(fin);
-    while (pc_readasm(fin,line,sizeof line)!=NULL) {
-      stripcomment(line);
-      instr=skipwhitespace(line);
-      /* ignore empty lines */
-      if (*instr=='\0')
-        continue;
-      if (tolower(*instr)=='l' && *(instr+1)=='.') {
-        int lindex=(int)hex2long(instr+2,NULL);
-        assert(lindex>=0 && lindex<sc_labnum);
-        lbltab[lindex]=codeindex;
-      } else {
-        /* get to the end of the instruction (make use of the '\n' that fgets()
-         * added at the end of the line; this way we will *always* drop on a
-         * whitespace character) */
-        for (params=instr; *params!='\0' && !isspace(*params); params++)
-          /* nothing */;
-        assert(params>instr);
-        i=findopcode(instr,(int)(params-instr));
-        if (opcodelist[i].name==NULL) {
-          *params='\0';
-          error(104,instr);     /* invalid assembler instruction */
-        } /* if */
-        if (opcodelist[i].segment==sIN_CSEG)
-          codeindex+=opcodelist[i].func(NULL,skipwhitespace(params),opcodelist[i].opcode);
-      } /* if */
-    } /* while */
-  } /* if */
+  assert_static(2*arraysize(opcodelist)<arraysize(ophash));
+  for (i=1; i<arraysize(opcodelist); i++)       /* entry 0 is reserved for "not found" */
+    ophash[opcode_place(opcodelist[i].name,strlen(opcodelist[i].name))]=(short)i;
+  codecells=numlabelrefs=dataruns=0;
+  lbltab=(ucell *)calloc(sc_labnum+1,sizeof(ucell));
+  if (lbltab==NULL)
+    error(103);                 /* insufficient memory */
+  pc_resetasm(fin);
+  while (pc_readasm(fin,line,sizeof line)!=NULL) {
+    instr=skipwhitespace(line);
+    if (*instr=='\0' || *instr==';')
+      continue;
+    stripcomment(instr);
+    if (tolower(*instr)=='l' && *(instr+1)=='.') {
+      i=(int)hex2long(instr+2,NULL);
+      assert(i>=0 && i<sc_labnum);
+      lbltab[i]=codecells*sizeof(cell);
+      continue;
+    } /* if */
+    /* get to the end of the instruction (make use of the '\n' that fgets()
+     * added at the end of the line; this way we will *always* drop on a
+     * whitespace character) */
+    for (params=instr; *params!='\0' && !iswhitespace(*params); params++)
+      /* nothing */;
+    assert(params>instr);
+    i=ophash[opcode_place(instr,(int)(params-instr))];
+    if (i==0) {
+      *params='\0';
+      error(104,instr);         /* invalid assembler instruction */
+    } /* if */
+    opcodelist[i].func(skipwhitespace(params),opcodelist[i].opcode);
+  } /* while */
+  for (i=0; i<numlabelrefs; i++)
+    codetab[labelrefs[i]]=lbltab[codetab[labelrefs[i]]];
 
-  /* Second pass (actually 2 more passes, one for all code and one for all data) */
   bytes_in=0;
   bytes_out=0;
-  for (pass=sIN_CSEG; pass<=sIN_DSEG; pass++) {
-    pc_resetasm(fin);
-    while (pc_readasm(fin,line,sizeof line)!=NULL) {
-      stripcomment(line);
-      instr=skipwhitespace(line);
-      /* ignore empty lines and labels (labels have a special syntax, so these
-       * must be parsed separately) */
-      if (*instr=='\0' || (tolower(*instr)=='l' && *(instr+1)=='.'))
-        continue;
-      /* get to the end of the instruction (make use of the '\n' that fgets()
-       * added at the end of the line; this way we will *always* drop on a
-       * whitespace character) */
-      for (params=instr; *params!='\0' && !isspace(*params); params++)
-        /* nothing */;
-      assert(params>instr);
-      i=findopcode(instr,(int)(params-instr));
-      if (opcodelist[i].name==NULL)
-        error(104, stripwhitespace(instr)); /* invalid assembler instruction */
-      if (opcodelist[i].segment==pass)
-        opcodelist[i].func(fout,skipwhitespace(params),opcodelist[i].opcode);
-    } /* while */
-  } /* for */
+  encbytes=0;
+  for (i=0; i<codecells; i++)
+    write_encoded(fout,codetab[i],1);
+  for (i=0; i<dataruns; i++)
+    write_encoded(fout,datatab[i].value,datatab[i].count);
+  flush_encoded(fout);
   if (bytes_out-bytes_in>0)
     longjmp(compact_err,1);
 
-  if (lbltab!=NULL) {
-    free(lbltab);
-    #if !defined NDEBUG
-      lbltab=NULL;
-    #endif
-  } /* if */
+  free(lbltab);
+  free(codetab);
+  free(labelrefs);
+  free(datatab);
+  lbltab=codetab=NULL;
+  labelrefs=NULL;
+  datatab=NULL;
+  codesize=labelrefsize=datasize=0;
 
   if (sc_compress)
     hdr.size=pc_lengthbin(fout);/* get this value before appending debug info */
