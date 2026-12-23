@@ -42,7 +42,6 @@
 #else
   #include <setjmp.h>
 #endif
-#include "hashtable/wrap_hashtable.h"
 #include "../amx/osdefs.h"
 #include "../amx/amx.h"
 
@@ -713,6 +712,7 @@ SC_FUNC void delete_consttable(constvalue_root *table);
 SC_FUNC symbol *add_constant(char *name,cell val,int vclass,int tag);
 SC_FUNC symbol *add_builtin_constant(char *name,cell val,int vclass,int tag);
 SC_FUNC symbol *add_builtin_string_constant(char *name,const char *val,int vclass);
+SC_FUNC symbol *set_builtin_string_constant(symbol *sym,char *name,const char *val,int vclass);
 SC_FUNC void exporttag(int tag);
 SC_FUNC void sc_attachdocumentation(symbol *sym);
 SC_FUNC void emit_parse_line(void);
@@ -746,6 +746,7 @@ SC_FUNC void litadd(cell value);
 SC_FUNC void litinsert(cell value,int pos);
 SC_FUNC int alphanum(char c);
 SC_FUNC int ishex(char c);
+SC_FUNC void clear_symbol_indexes(void);
 SC_FUNC void delete_symbol(symbol *root,symbol *sym);
 SC_FUNC void delete_symbols(symbol *root,int level,int delete_labels,int delete_functions);
 SC_FUNC int refer_symbol(symbol *entry,symbol *bywhom);
@@ -754,6 +755,7 @@ SC_FUNC void markinitialized(symbol *sym,int assignment,int modification);
 SC_FUNC void clearassignments(int fromlevel);
 SC_FUNC void memoizeassignments(int fromlevel,symstate **assignments);
 SC_FUNC void restoreassignments(int fromlevel,symstate *assignments);
+SC_FUNC symbol *replace_symbol(symbol *root,symbol *oldsym,symbol *newsym);
 SC_FUNC void rename_symbol(symbol *sym,const char *newname);
 SC_FUNC symbol *findglb(const char *name,int filter);
 SC_FUNC symbol *findloc(const char *name);
@@ -782,6 +784,7 @@ SC_FUNC void begdseg(void);
 SC_FUNC void setline(int chkbounds);
 SC_FUNC void setfiledirect(char *name);
 SC_FUNC void setfileconst(char *name);
+SC_FUNC void clear_fileconsts(void);
 SC_FUNC void setlinedirect(int line);
 SC_FUNC void setlineconst(int line);
 SC_FUNC void setlabel(int number);
@@ -884,6 +887,31 @@ SC_FUNC void stgdel(int index,cell code_index);
 SC_FUNC int stgget(int *index,cell *code_index);
 SC_FUNC void stgset(int onoff);
 
+/* most files are opened many times, so their texts stay in memory */
+typedef struct s_srctext {
+  struct s_srctext *next;
+  char *name;
+  unsigned char *text;  /* NULL if the file cannot be opened */
+  int length;
+  int utf8;             /* -1 before scan_utf8() */
+} srctext;
+
+typedef struct s_srcfile {
+  srctext *src;
+  int pos;
+  int eof;              /* like feof(), only set by reading past the end */
+} srcfile;
+
+/* lines that an "#if" leaves out, up to the directive that ends them */
+typedef struct s_srcskip {
+  struct s_srcskip *next;
+  const srctext *src;
+  int from,to;
+  int numlines;
+  int iflevel;
+  int ctrlchar;
+} srcskip;
+
 /* function prototypes in SCLIST.C */
 SC_FUNC char* duplicatestring(const char* sourcestring);
 SC_FUNC stringpair *insert_alias(char *name,char *alias);
@@ -899,6 +927,14 @@ SC_FUNC void delete_substtable(void);
 SC_FUNC stringlist *insert_sourcefile(char *string);
 SC_FUNC char *get_sourcefile(int index);
 SC_FUNC void delete_sourcefiletable(void);
+SC_FUNC srcfile *srcopen(char *filename);
+SC_FUNC void srcclose(srcfile *file);
+SC_FUNC void srcseek(srcfile *file,int pos);
+SC_FUNC char *srcgets(srcfile *file,unsigned char *target,int maxchars);
+SC_FUNC void delete_srctexttable(void);
+SC_FUNC srcskip *insert_srcskip(const srcskip *skip);
+SC_FUNC srcskip *find_srcskip(const srcfile *file,int iflevel);
+SC_FUNC void delete_srcskiptable(void);
 SC_FUNC stringlist *insert_docstring(char *string);
 SC_FUNC char *get_docstring(int index);
 SC_FUNC void delete_docstring(int index);
@@ -936,7 +972,7 @@ SC_FUNC int cp_path(const char *root,const char *directory);
 SC_FUNC int cp_set(const char *name);
 SC_FUNC cell cp_translate(const unsigned char *string,const unsigned char **endptr);
 SC_FUNC cell get_utf8_char(const unsigned char *string,const unsigned char **endptr);
-SC_FUNC int scan_utf8(FILE *fp,const char *filename);
+SC_FUNC int scan_utf8(srcfile *file,const char *filename);
 
 /* function prototypes in SCSTATE.C */
 SC_FUNC constvalue *automaton_add(const char *name);
@@ -959,7 +995,6 @@ SC_FUNC int state_conflict_id(int listid1,int listid2);
 #if !defined SC_SKIP_VDECL
 SC_VDECL symbol loctab;       /* local symbol table */
 SC_VDECL symbol glbtab;       /* global symbol table */
-SC_VDECL struct hashtable_t symbol_cache_ht;
 SC_VDECL symbol *line_sym;
 SC_VDECL cell *litq;          /* the literal queue */
 SC_VDECL unsigned char pline[]; /* the line read from the input file */
@@ -987,6 +1022,7 @@ SC_VDECL cell code_idx;       /* number of bytes with generated code */
 SC_VDECL int ntv_funcid;      /* incremental number of native function */
 SC_VDECL int errnum;          /* number of errors */
 SC_VDECL int warnnum;         /* number of warnings */
+SC_VDECL int errorcalls;
 SC_VDECL int sc_debug;        /* debug/optimization options (bit field) */
 SC_VDECL int sc_packstr;      /* strings are packed by default? */
 SC_VDECL int sc_asmfile;      /* create .ASM file? */
@@ -1038,8 +1074,8 @@ SC_VDECL char *sc_tokens[];
 SC_VDECL constvalue_root sc_automaton_tab; /* automaton table */
 SC_VDECL constvalue_root sc_state_tab;     /* state table */
 
-SC_VDECL FILE *inpf;          /* file read from (source or include) */
-SC_VDECL FILE *inpf_org;      /* main source file */
+SC_VDECL srcfile *inpf;       /* file read from (source or include) */
+SC_VDECL srcfile *inpf_org;   /* main source file */
 SC_VDECL FILE *outf;          /* file written to */
 
 SC_VDECL jmp_buf errbuf;      /* target of longjmp() on a fatal error */

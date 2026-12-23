@@ -258,6 +258,7 @@ SC_FUNC int error(long number,...)
   notice=(unsigned long)number >> (sizeof(long)*4);
   number&=(~(unsigned long)0) >> (sizeof(long)*4);
   assert(number>0 && number<300);
+  errorcalls++;
 
   /* errflag is reset on each semicolon.
    * In a two-pass compiler, an error should not be reported twice. Therefore
