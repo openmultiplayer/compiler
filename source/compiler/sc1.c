@@ -1947,20 +1947,19 @@ static void dumplits(void)
       outval(count,TRUE);
       i+=count;
     } else {
+      char line[16*(sizeof(cell)*2+1)+2];       /* row_len values and "\n\0" */
+      int len=0;
       defstorage();
-      j=row_len;       /* 16 values per line */
-      while (j && i<litidx){
-        outval(litq[i],FALSE);
-        stgwrite(" ");
-        i++;
-        j--;
-        if (j==0 || i>=litidx)
-          stgwrite("\n");         /* force a newline after 10 dumps */
-        /* Note: stgwrite() buffers a line until it is complete. It recognizes
-         * the end of line as a sequence of "\n\0", so something like "\n\t"
-         * so should not be passed to stgwrite().
-         */
-      } /* while */
+      for (j=0; j<row_len && i<litidx; j++,i++) {
+        const char *str=itoh(litq[i]);
+        while (*str!='\0')
+          line[len++]=*str++;
+        line[len++]=' ';
+      } /* for */
+      line[len++]='\n';         /* force a newline after 16 dumps */
+      line[len]='\0';
+      assert(len<(int)sizeof line);
+      stgwrite(line);
     } /* if */
   } /* while */
 }
@@ -3004,7 +3003,7 @@ static cell init(int ident,int *tag,int *errorfound)
       litidx=1;         /* reset literal queue */
     } /* if */
     *tag=0;
-  } else if (constexpr(&i,tag,NULL)){
+  } else if (matchliteral(&i,tag) || constexpr(&i,tag,NULL)){
     litadd(i);          /* store expression result in literal table */
   } else {
     if (errorfound!=NULL)
@@ -6577,6 +6576,7 @@ static int doswitch(void)
   char *str;
   constvalue_root caselist = { NULL, NULL};   /* case list starts empty */
   constvalue *cse,*csp,*newval;
+  constvalue *lastcase=NULL;    /* the case label that was inserted last */
   char labelname[sNAMEMAX+1];
   symstate *assignments=NULL;
   short save_allowtags;
@@ -6650,9 +6650,11 @@ static int doswitch(void)
          * that advanced abstract machines can sift the case table with a
          * binary search). Check for duplicate case values at the same time.
          */
-        for (csp=NULL, cse=caselist.first;
-             cse!=NULL && cse->value<val;
-             csp=cse, cse=cse->next)
+        if (lastcase!=NULL && lastcase->value<val)
+          csp=lastcase, cse=lastcase->next;     /* no need to start at the first */
+        else
+          csp=NULL, cse=caselist.first;
+        for ( ; cse!=NULL && cse->value<val; csp=cse, cse=cse->next)
           /* nothing */;
         if (cse!=NULL && cse->value==val)
           error(40,val);                /* duplicate "case" label */
@@ -6667,6 +6669,7 @@ static int doswitch(void)
         newval=insert_constval(csp,cse,itoh(lbl_case),val,0);
         if (csp==NULL)
           caselist.first=newval;
+        lastcase=newval;
         if (matchtoken(tDBLDOT)) {
           cell end;
           constexpr(&end,&csetag,NULL);
@@ -6677,14 +6680,14 @@ static int doswitch(void)
           while (++val<=end) {
             casecount++;
             /* find the new insertion point */
-            for (csp=NULL, cse=caselist.first;
+            for (csp=lastcase, cse=lastcase->next;
                  cse!=NULL && cse->value<val;
                  csp=cse, cse=cse->next)
               /* nothing */;
             if (cse!=NULL && cse->value==val)
               error(40,val);            /* duplicate "case" label */
             assert(csp==NULL || csp->next==cse);
-            insert_constval(csp,cse,itoh(lbl_case),val,0);
+            lastcase=insert_constval(csp,cse,itoh(lbl_case),val,0);
           } /* while */
         } /* if */
       } while (matchtoken(','));

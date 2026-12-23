@@ -329,8 +329,12 @@ static void write_encoded(FILE *fbin,ucell c,int num)
   while (num-->0) {
     if (encbytes+len>arraysize(encbuf))
       flush_encoded(fbin);
-    for (i=0; i<len; i++)
-      encbuf[encbytes++]=bytes[i];
+    if (len==1) {
+      encbuf[encbytes++]=bytes[0];
+    } else {
+      for (i=0; i<len; i++)
+        encbuf[encbytes++]=bytes[i];
+    } /* if */
   } /* while */
 }
 

@@ -2694,6 +2694,8 @@ SC_FUNC int matchtoken(int token)
   char *str;
   int tok;
 
+  if (_pushed && _lextok!=token && token!=tTERM)
+    return 0;           /* the token stays pushed back */
   tok=lex(&val,&str);
   if (tok==token || (token==tTERM && (tok==';' || tok==tENDEXPR))) {
     return 1;
@@ -2707,6 +2709,62 @@ SC_FUNC int matchtoken(int token)
     lexpush();
     return 0;
   } /* if */
+}
+
+/*  matchliteral
+ *
+ *  Reads a number (with an optional minus sign) in the initialler list of an
+ *  array, if it is the complete expression: a "," or a "}" must follow it on
+ *  the same line. Anything else is left for constexpr().
+ *  The token must already have been read and pushed back, by matchtoken().
+ *
+ *  Global references: lptr     (altered)
+ *                     _pushed  (altered)
+ */
+SC_FUNC int matchliteral(cell *val,int *tag)
+{
+  const unsigned char *ptr=lptr;
+  int negate=FALSE;
+  char *str;
+
+  if (!_pushed || pc_docexpr || pc_isrecording || preproc_end!=NULL)
+    return FALSE;
+  if (_lextok=='-') {
+    /* the token behind the "-" is still unread, it must be a decimal number */
+    if (!isdigit(*ptr))
+      return FALSE;
+    while (isdigit(*ptr))
+      ptr++;
+    if (*ptr=='.') {
+      ptr++;
+      if (sc_rationaltag==0 || rational_digits!=0 || !isdigit(*ptr))
+        return FALSE;
+      while (isdigit(*ptr))
+        ptr++;
+    } /* if */
+    negate=TRUE;
+  } else if (_lextok!=tNUMBER && _lextok!=tRATIONAL) {
+    return FALSE;
+  } /* if */
+  while (*ptr==' ' || *ptr=='\t')
+    ptr++;
+  if (*ptr!=',' && *ptr!='}')
+    return FALSE;
+
+  _pushed=FALSE;
+  if (negate)
+    lex(val,&str);
+  errorset(sEXPRRELEASE,0);
+  *val=_lexval;
+  *tag=0;
+  if (_lextok==tRATIONAL) {
+    *tag=sc_rationaltag;
+    if (negate)
+      *val=*val ^ ((ucell)1 << (PAWN_CELL_SIZE-1));      /* flip the sign bit */
+  } else if (negate) {
+    *val=-*val;
+  } /* if */
+  return TRUE;
 }
 
 /*  tokeninfo
@@ -3490,11 +3548,14 @@ SC_FUNC int refer_symbol(symbol *entry,symbol *bywhom)
   assert(entry!=NULL);
   assert(entry->refer!=NULL);
 
-  /* see if it is already there */
+  /* see if it is already there (often, it is the same one as the last time) */
+  if (entry->lastrefer<entry->numrefers && entry->refer[entry->lastrefer]==bywhom)
+    return TRUE;
   for (count=0; count<entry->numrefers && entry->refer[count]!=bywhom; count++)
     /* nothing */;
   if (count<entry->numrefers) {
     assert(entry->refer[count]==bywhom);
+    entry->lastrefer=count;
     return TRUE;
   } /* if */
 
@@ -3521,6 +3582,7 @@ SC_FUNC int refer_symbol(symbol *entry,symbol *bywhom)
   /* add the referrer */
   assert(entry->refer[count]==NULL);
   entry->refer[count]=bywhom;
+  entry->lastrefer=count;
   return TRUE;
 }
 

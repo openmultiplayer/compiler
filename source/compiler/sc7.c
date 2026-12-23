@@ -1388,13 +1388,13 @@ SC_FUNC void stgwrite(const char *str)
     if (stgidx>=2 && stgbuf[stgidx-1]=='\0' && stgbuf[stgidx-2]!='\n')
       stgidx-=1;                        /* overwrite last '\0' */
     CHECK_STGBUFFER(stgidx+st_len+1);
-    strcpy(stgbuf+stgidx,str);          /* copy to staging buffer */
+    memcpy(stgbuf+stgidx,str,st_len+1); /* copy to staging buffer */
     stgidx+=st_len+1;
     stglen+=st_len;
   } else {
     len=(stgbuf!=NULL) ? stglen : 0;
     CHECK_STGBUFFER(len+st_len+1);
-    strcpy(stgbuf+len,str);
+    memcpy(stgbuf+len,str,st_len+1);
     len=len+st_len;
     stglen=len;
     if (len>0 && stgbuf[len-1]=='\n') {

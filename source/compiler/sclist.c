@@ -562,10 +562,11 @@ SC_FUNC void delete_autolisttable(void)
 
 /* ----- value pair list ----------------------------------------- */
 static valuepair heaplist = {NULL, 0, 0};
+static valuepair *heaplist_last = &heaplist;
 
 SC_FUNC valuepair *push_heaplist(long first, long second)
 {
-  valuepair *cur, *last;
+  valuepair *cur;
   if ((cur=malloc(sizeof(valuepair)))==NULL)
     error(103);       /* insufficient memory (fatal error) */
 
@@ -573,9 +574,8 @@ SC_FUNC valuepair *push_heaplist(long first, long second)
   cur->second=second;
   cur->next=NULL;
 
-  for (last=&heaplist; last->next!=NULL; last=last->next)
-    /* nothing */;
-  last->next=cur;
+  heaplist_last->next=cur;
+  heaplist_last=cur;
   return cur;
 }
 
@@ -591,6 +591,8 @@ SC_FUNC int popfront_heaplist(long *first, long *second)
 
   /* unlink and free */
   heaplist.next=front->next;
+  if (heaplist_last==front)
+    heaplist_last=&heaplist;
   free(front);
   return 1;
 }
@@ -603,6 +605,7 @@ SC_FUNC void delete_heaplisttable(void)
     heaplist.next=cur->next;
     free(cur);
   } /* while */
+  heaplist_last=&heaplist;
 }
 
 
