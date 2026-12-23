@@ -5190,8 +5190,47 @@ static long max_stacksize_recurse(symbol **sourcesym,symbol *sym,symbol **rsourc
     if (count>*pubfuncparams)
       *pubfuncparams=count;
   } /* if */
-
   return maxsize+basesize;
+}
+
+static long max_stacksize_fast(symbol *sym,long *memo,
+                               unsigned char *visit_state,int *recursion)
+{
+  long maxsize;
+  int i,index;
+
+  assert(sym!=NULL);
+  assert(sym->ident==iFUNCTN);
+  assert((sym->usage & uNATIVE)==0);
+  index=sym->compound;
+  assert(index>0);
+
+  if (visit_state[index]==2)
+    return memo[index];
+  if (visit_state[index]==1) {
+    *recursion=TRUE;
+    return 0;
+  } /* if */
+
+  visit_state[index]=1;
+  maxsize=sym->x.stacksize;
+  for (i=0; i<sym->numrefers && !*recursion; i++) {
+    if (sym->refer[i]!=NULL) {
+      long size;
+      assert(sym->refer[i]->ident==iFUNCTN);
+      assert((sym->refer[i]->usage & uNATIVE)==0);
+      size=sym->x.stacksize
+           +max_stacksize_fast(sym->refer[i],memo,visit_state,recursion);
+      if (maxsize<size)
+        maxsize=size;
+    } /* if */
+  } /* for */
+
+  if (!*recursion) {
+    visit_state[index]=2;
+    memo[index]=maxsize;
+  } /* if */
+  return maxsize;
 }
 
 static long max_stacksize(symbol *root,int *recursion)
@@ -5210,6 +5249,8 @@ static long max_stacksize(symbol *root,int *recursion)
   int maxparams,numfunctions;
   symbol *sym;
   symbol **symstack,**rsymstack;
+  long *memo;
+  unsigned char *visit_state;
 
   assert(root!=NULL);
   assert(recursion!=NULL);
@@ -5225,45 +5266,83 @@ static long max_stacksize(symbol *root,int *recursion)
   /* allocate function symbol stack */
   symstack=(symbol **)malloc((numfunctions+1)*sizeof(symbol*));
   rsymstack=(symbol **)malloc((numfunctions+1)*sizeof(symbol*));
-  if (symstack==NULL || rsymstack==NULL)
+  memo=(long *)calloc((numfunctions+1),sizeof(long));
+  visit_state=(unsigned char *)calloc((numfunctions+1),sizeof(unsigned char));
+  if (symstack==NULL || rsymstack==NULL || memo==NULL || visit_state==NULL)
     error(103);         /* insufficient memory (fatal error) */
   memset(symstack,0,(numfunctions+1)*sizeof(symbol*));
   memset(rsymstack,0,(numfunctions+1)*sizeof(symbol*));
 
-  maxsize=0;
+  /* The compound field is unused for functions. Use it as a compact index
+   * into the memo table for the duration of this analysis. */
+  numfunctions=0;
   maxparams=0;
-  *recursion=FALSE;     /* assume no recursion */
   for (sym=root->next; sym!=NULL; sym=sym->next) {
-    int recursion_detected;
-    /* drop out if this is not a user-implemented function */
-    if (sym->ident!=iFUNCTN || (sym->usage & uNATIVE)!=0)
-      continue;
-    /* accumulate stack size for this symbol */
-    symstack[0]=sym;
-    assert(symstack[1]==NULL);
-    recursion_detected=FALSE;
-    size=max_stacksize_recurse(symstack,sym,rsymstack,0L,&maxparams,&recursion_detected);
-    if (recursion_detected && pc_recursion) {
-      if (rsymstack[1]==NULL) {
-        pc_printf("recursion detected: function %s directly calls itself\n", sym->name);
-      } else {
-        int i;
-        pc_printf("recursion detected: function %s indirectly calls itself:\n", sym->name);
-        pc_printf("%s ", sym->name);
-        for (i=1; rsymstack[i]!=NULL; i++) {
-          pc_printf("<- %s ", rsymstack[i]->name);
-        }
-        pc_printf("<- %s\n", sym->name);
-      }
-      *recursion=recursion_detected;
-    }
-    assert(size>=0);
-    if (maxsize<size)
-      maxsize=size;
+    if (sym->ident==iFUNCTN && (sym->usage & uNATIVE)==0) {
+      sym->compound=++numfunctions;
+      if ((sym->usage & uPUBLIC)!=0) {
+        arginfo *arg=sym->dim.arglist;
+        int count=0;
+        assert(arg!=0);
+        while (arg->ident!=0) {
+          count++;
+          arg++;
+        } /* while */
+        if (count>maxparams)
+          maxparams=count;
+      } /* if */
+    } /* if */
   } /* for */
 
+  maxsize=0;
+  *recursion=FALSE;     /* assume no recursion */
+  if (!pc_recursion) {
+    for (sym=root->next; sym!=NULL && !*recursion; sym=sym->next) {
+      if (sym->ident==iFUNCTN && (sym->usage & uNATIVE)==0) {
+        size=max_stacksize_fast(sym,memo,visit_state,recursion);
+        if (maxsize<size)
+          maxsize=size;
+      } /* if */
+    } /* for */
+  } else {
+    for (sym=root->next; sym!=NULL; sym=sym->next) {
+      int recursion_detected;
+      /* drop out if this is not a user-implemented function */
+      if (sym->ident!=iFUNCTN || (sym->usage & uNATIVE)!=0)
+        continue;
+      /* accumulate stack size for this symbol */
+      symstack[0]=sym;
+      assert(symstack[1]==NULL);
+      recursion_detected=FALSE;
+      size=max_stacksize_recurse(symstack,sym,rsymstack,0L,&maxparams,&recursion_detected);
+      if (recursion_detected) {
+        if (rsymstack[1]==NULL) {
+          pc_printf("recursion detected: function %s directly calls itself\n", sym->name);
+        } else {
+          int i;
+          pc_printf("recursion detected: function %s indirectly calls itself:\n", sym->name);
+          pc_printf("%s ", sym->name);
+          for (i=1; rsymstack[i]!=NULL; i++) {
+            pc_printf("<- %s ", rsymstack[i]->name);
+          }
+          pc_printf("<- %s\n", sym->name);
+        }
+        *recursion=recursion_detected;
+      }
+      assert(size>=0);
+      if (maxsize<size)
+        maxsize=size;
+    } /* for */
+  } /* if */
+
+  for (sym=root->next; sym!=NULL; sym=sym->next) {
+    if (sym->ident==iFUNCTN && (sym->usage & uNATIVE)==0)
+      sym->compound=0;
+  } /* for */
   free((void*)symstack);
   free((void*)rsymstack);
+  free((void*)memo);
+  free((void*)visit_state);
   maxsize++;                  /* +1 because a zero cell is always pushed on top
                                * of the stack to catch stack overwrites */
   return maxsize+(maxparams+1);/* +1 because # of parameters is always pushed on entry */

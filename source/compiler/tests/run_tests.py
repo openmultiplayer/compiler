@@ -6,6 +6,7 @@ import os.path
 import re
 import subprocess
 import sys
+import time
 
 parser = argparse.ArgumentParser()
 parser.add_argument('-c', '--compiler',
@@ -58,16 +59,23 @@ def strip(s):
   return s.strip(' \t\r\n')
 
 class OutputCheckTest:
-  def __init__(self, name, errors=None, extra_args=None):
+  def __init__(self, name, errors=None, extra_args=None,
+               stdout_contains=None, stdout_not_contains=None,
+               max_seconds=None):
     self.name = name
     self.errors = errors
     self.extra_args = extra_args
+    self.stdout_contains = stdout_contains or []
+    self.stdout_not_contains = stdout_not_contains or []
+    self.max_seconds = max_seconds
 
   def run(self):
     args = [self.name + '.pwn']
     if self.extra_args is not None:
       args += self.extra_args
+    started = time.time()
     process, stdout, stderr = run_compiler(args=args)
+    elapsed = time.time() - started
     if self.errors is None:
       if process.returncode != 0:
         result = False
@@ -83,6 +91,27 @@ class OutputCheckTest:
         'Error output didn\'t match\n\nExpected errors:\n\n{}\n\n'
         'Actual errors:\n\n{}'
       ).format(expected_errors, errors)
+      return False
+
+    for expected in self.stdout_contains:
+      if expected not in stdout:
+        self.fail_reason = (
+          'Compiler output didn\'t contain:\n\n{}\n\nActual output:\n\n{}'
+        ).format(expected, stdout)
+        return False
+
+    for unexpected in self.stdout_not_contains:
+      if unexpected in stdout:
+        self.fail_reason = (
+          'Compiler output unexpectedly contained:\n\n{}\n\n'
+          'Actual output:\n\n{}'
+        ).format(unexpected, stdout)
+        return False
+
+    if self.max_seconds is not None and elapsed > self.max_seconds:
+      self.fail_reason = (
+        'Compilation took {:.3f} seconds, limit is {:.3f} seconds'
+      ).format(elapsed, self.max_seconds)
       return False
     return True
 
@@ -192,7 +221,10 @@ for meta_file in glob.glob('*.meta'):
     tests.append(OutputCheckTest(
       name=name,
       errors=metadata.get('errors'),
-      extra_args=metadata.get('extra_args')))
+      extra_args=metadata.get('extra_args'),
+      stdout_contains=metadata.get('stdout_contains'),
+      stdout_not_contains=metadata.get('stdout_not_contains'),
+      max_seconds=metadata.get('max_seconds')))
   elif test_type == 'pcode_check':
     tests.append(PCodeCheckTest(
       name=name,

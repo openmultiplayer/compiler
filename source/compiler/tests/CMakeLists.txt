@@ -23,6 +23,9 @@ if(PYTHONINTERP_FOUND)
         -i ../../../include
         ${test_name}
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    if(test_name MATCHES "^stack_usage_")
+      set_tests_properties(${test_name} PROPERTIES TIMEOUT 10)
+    endif()
   endforeach()
 else()
   message("Python was not found, you will not be able to run the tests")

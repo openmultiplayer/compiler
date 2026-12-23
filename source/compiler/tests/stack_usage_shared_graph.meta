@@ -1,0 +1,7 @@
+{
+  'test_type': 'output_check',
+  'extra_args': ['-d3'],
+  'stdout_contains': ['estimated max. usage=167 cells (668 bytes)'],
+  'stdout_not_contains': ['unknown, due to recursion'],
+  'max_seconds': 5.0
+}

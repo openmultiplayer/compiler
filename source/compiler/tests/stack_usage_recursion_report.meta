@@ -1,0 +1,11 @@
+{
+  'test_type': 'output_check',
+  'extra_args': ['-d3', '-R+'],
+  'stdout_contains': [
+    'recursion detected:',
+    'first',
+    'second',
+    'third',
+    'estimated max. usage: unknown, due to recursion'
+  ]
+}
