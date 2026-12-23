@@ -70,6 +70,7 @@ static char ifstack[sCOMP_STACK]; /* "#if" stack */
 static short iflevel;   /* nesting level if #if/#else/#endif */
 static short skiplevel; /* level at which we started skipping (including nested #if .. #endif) */
 static unsigned char term_expr[] = "";
+static const unsigned char *preproc_end=NULL; /* end of the preprocessor expression being parsed */
 static int listline=-1; /* "current line" for the list file */
 static short iskipwspace=FALSE; /* skipped whitespace(s) before the last read token? */
 
@@ -974,7 +975,9 @@ static int preproc_expr(cell *val,int *tag)
   term=strchr((char*)pline,'\0');
   assert(term!=NULL);
   chrcat((char*)pline,PREPROC_TERM);    /* the "DEL" code (see SC.H) */
+  preproc_end=(unsigned char*)term;
   result=constexpr(val,tag,NULL);       /* get value (or 0 on error) */
+  preproc_end=NULL;
   *term='\0';                           /* erase the token (if still present) */
   lexclr(FALSE);                        /* clear any "pushed" tokens */
   return result;
@@ -2118,8 +2121,8 @@ static const unsigned char *unpackedstring(const unsigned char *lptr,int *flags)
     }
     litadd(litchar(&lptr,*flags | UTF8MODE));  /* litchar() alters "lptr" */
   } /* while */
-    /* keep going if we're still in a multi-line string */
-    if (!(*flags & MULTILINE)) {
+    /* keep going if we're still in a multi-line string (not in a directive) */
+    if (!(*flags & MULTILINE) || preproc_end!=NULL) {
       imlstring=0;
       break;
     }
@@ -2226,8 +2229,8 @@ static const unsigned char *packedstring(const unsigned char *lptr,int *flags)
     } /* if */
     i=(i+sizeof(ucell)-(sCHARBITS/8)) % sizeof(ucell);
   } /* while */
-    /* keep going if we're still in a multi-line string */
-    if (!(*flags & MULTILINE)) {
+    /* keep going if we're still in a multi-line string (not in a directive) */
+    if (!(*flags & MULTILINE) || preproc_end!=NULL) {
       imlstring=0;
       break;
     }
@@ -2304,6 +2307,7 @@ SC_FUNC void lexinit(void)
   imlstring=0;          /* currently not in a multiline string */
   _pushed=FALSE;        /* no token pushed back into lex */
   _lexnewline=FALSE;
+  preproc_end=NULL;
 }
 
 SC_FUNC int lex(cell *lexvalue,char **lexsym)
@@ -2332,7 +2336,9 @@ SC_FUNC int lex(cell *lexvalue,char **lexsym)
   newline= (lptr==pline);       /* does lptr point to start of line buffer */
   while (*lptr<=' ') {          /* delete leading white space */
     iskipwspace=TRUE;
-    if (*lptr=='\0') {
+    if (*lptr=='\0' && preproc_end!=NULL) {
+      lptr=preproc_end;         /* never read past the line of a directive */
+    } else if (*lptr=='\0') {
       preprocess();             /* preprocess resets "lptr" */
       if (!freading)
         return 0;
@@ -2482,7 +2488,8 @@ SC_FUNC int lex(cell *lexvalue,char **lexsym)
     errorset(sRESET,0); /* reset error flag (clear the "panic mode")*/
   } else {
     _lextok=*lptr;      /* if every match fails, return the character */
-    lptr+=1;            /* increase the "lptr" pointer */
+    if (lptr!=preproc_end)      /* the terminator stays, so it is found again */
+      lptr+=1;          /* increase the "lptr" pointer */
   } /* if */
 
   if (pc_docexpr) {     /* optionally concatenate to documentation string */
