@@ -6020,6 +6020,7 @@ static int test(int label,int parens,int invert)
   cell constval;
   symbol *sym;
   int localstaging=FALSE;
+  const short save_intest=sc_intest;
 
   if (!staging) {
     stgset(TRUE);               /* start staging */
@@ -6030,7 +6031,6 @@ static int test(int label,int parens,int invert)
     #endif
   } /* if */
 
-  PUSHSTK_I(sc_intest);
   sc_intest=TRUE;
   endtok=0;
   if (parens!=TEST_PLAIN) {
@@ -6061,7 +6061,7 @@ static int test(int label,int parens,int invert)
   } /* if */
   if (ident==iCONSTEXPR) {      /* constant expression */
     int testtype=0;
-    sc_intest=(short)POPSTK_I();/* restore stack */
+    sc_intest=save_intest;      /* restore */
     stgdel(index,cidx);
     if (constval) {             /* code always executed */
       error(206);               /* redundant test: always non-zero */
@@ -6084,7 +6084,7 @@ static int test(int label,int parens,int invert)
   else
     jmp_eq0(label);             /* jump to label if false (equal to 0) */
   markexpr(sEXPR,NULL,0);       /* end expression (give optimizer a chance) */
-  sc_intest=(short)POPSTK_I();  /* double typecast to avoid warning with Microsoft C */
+  sc_intest=save_intest;        /* restore */
   if (localstaging) {
     stgout(0);                  /* output queue from the very beginning (see
                                  * assert() when localstaging is set to TRUE) */
@@ -6347,6 +6347,7 @@ static int doswitch(void)
   constvalue *cse,*csp,*newval;
   char labelname[sNAMEMAX+1];
   symstate *assignments=NULL;
+  short save_allowtags;
 
   endtok= matchtoken('(') ? ')' : tDO;
   ident=doexpr(TRUE,FALSE,FALSE,FALSE,&swtag,NULL,TRUE,NULL);   /* evaluate switch expression */
@@ -6391,7 +6392,7 @@ static int doswitch(void)
       if (swdefault!=FALSE)
         error(15);        /* "default" case must be last in switch statement */
       lbl_case=getlabel();
-      PUSHSTK_I(sc_allowtags);
+      save_allowtags=sc_allowtags;
       sc_allowtags=FALSE; /* do not allow tagnames here */
       do {
         casecount++;
@@ -6456,7 +6457,7 @@ static int doswitch(void)
         } /* if */
       } while (matchtoken(','));
       needtoken(':');                   /* ':' ends the case */
-      sc_allowtags=(short)POPSTK_I();   /* reset */
+      sc_allowtags=save_allowtags;      /* reset */
       setlabel(lbl_case);
       statement(NULL,FALSE);
       jumplabel(lbl_exit);
@@ -6550,7 +6551,7 @@ static void docase(int isdefault)
   if (!isdefault) {
     /* try to skim through the case values, so they won't be
      * misinterpreted as a separate statement later */
-    PUSHSTK_I(sc_allowtags);
+    const short save_allowtags=sc_allowtags;
     sc_allowtags=FALSE;             /* do not allow tagnames here */
     do {
       /* no need to verify the values, as the error output is blocked
@@ -6560,7 +6561,7 @@ static void docase(int isdefault)
       if (matchtoken(tDBLDOT))
         constexpr(NULL,NULL,NULL);
     } while (matchtoken(','));
-    sc_allowtags=(short)POPSTK_I(); /* reset */
+    sc_allowtags=save_allowtags;    /* reset */
   } /* if */
   needtoken(':');                   /* ':' ends the case */
 }

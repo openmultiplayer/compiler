@@ -1139,6 +1139,7 @@ static int hier14(value *lval1)
 
 static int hier13(value *lval)
 {
+  short save_allowtags;
   int lvalue=plnge1(hier12,lval);
   if (matchtoken('?')) {
     int locheap=decl_heap;      /* save current heap delta */
@@ -1165,7 +1166,7 @@ static int hier13(value *lval)
       assert(result);           /* pop off equally many items than were pushed */
     } /* if */
     jmp_eq0(flab1);             /* go to second expression if primary register==0 */
-    PUSHSTK_I(sc_allowtags);
+    save_allowtags=sc_allowtags;
     sc_allowtags=FALSE;         /* do not allow tagnames here (colon is a special token) */
     if (sc_status==statWRITE) {
       modheap(heap1*sizeof(cell));
@@ -1175,7 +1176,7 @@ static int hier13(value *lval)
       rvalue(lval);
     if (lval->ident==iCONSTEXPR)        /* load constant here */
       ldconst(lval->constval,sPRI);
-    sc_allowtags=(short)POPSTK_I();     /* restore */
+    sc_allowtags=save_allowtags;        /* restore */
     heap1=decl_heap-locheap;    /* save heap space used in "true" branch */
     assert(heap1>=0);
     decl_heap=locheap;          /* restore heap delta */
@@ -2045,8 +2046,8 @@ static int primary(value *lval)
 
   if (matchtoken('(')) {        /* sub-expression - (expression,...) */
     int first=TRUE;
-    PUSHSTK_I(sc_intest);
-    PUSHSTK_I(sc_allowtags);
+    const short save_intest=sc_intest;
+    const short save_allowtags=sc_allowtags;
 
     sc_intest=FALSE;            /* no longer in "test" expression */
     sc_allowtags=TRUE;          /* allow tagnames to be used in parenthesized expressions */
@@ -2070,8 +2071,8 @@ static int primary(value *lval)
     needtoken(')');
     lexclr(FALSE);              /* clear lex() push-back, it should have been
                                  * cleared already by needtoken() */
-    sc_allowtags=(short)POPSTK_I();
-    sc_intest=(short)POPSTK_I();
+    sc_allowtags=save_allowtags;
+    sc_intest=save_intest;
     return lvalue;
   } /* if */
 

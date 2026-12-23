@@ -1,0 +1,8 @@
+{
+  'test_type': 'output_check',
+  'errors': """
+eof_in_expression.pwn(1) : error 001: expected token: ")", but found "("
+eof_in_expression.pwn(2) : warning 203: symbol is never used: "r"
+eof_in_expression.pwn(2) : error 013: no entry point (no public functions)
+  """
+}
