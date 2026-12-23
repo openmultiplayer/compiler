@@ -1,0 +1,7 @@
+{
+  'test_type': 'output_check',
+  'errors': """
+unary_plus_operator.pwn(2) : error 001: expected token: ")", but found "-end of file-"
+unary_plus_operator.pwn(2) : error 062: number of operands does not fit the operator
+  """
+}

@@ -24,8 +24,8 @@ forward test_nosuggest3();
 public test_nosuggest3()
 {
 	// float.inc is not #included, so float() is not defined.
-	// After the 1'st pass the compiler thinks float() is an unimplemented function,
-	// so it shouldn't suggest variable "flt" in this case.
+	// The compiler may suggest the similarly named native function fstat(),
+	// but it shouldn't suggest variable "flt" in this case.
 	new Float:flt;
 	return float(0);
 	#pragma unused flt

@@ -1,0 +1,9 @@
+main()
+{
+  recurse();
+}
+
+recurse()
+{
+  recurse();
+}

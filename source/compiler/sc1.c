@@ -223,6 +223,9 @@ static int wq[wqTABSZ];         /* "while queue", internal stack for nested loop
 static int *wqptr;              /* pointer to next entry */
 static time_t now;              /* current timestamp, for built-in constants "__time" and "__timestamp" */
 static char reportname[_MAX_PATH];/* report file name */
+
+#define TAGHASHSIZE   256
+static constvalue *recent_tags[TAGHASHSIZE];
 #if !defined SC_LIGHT
   static char sc_rootpath[_MAX_PATH];
   static char *sc_documentation=NULL;/* main documentation */
@@ -526,7 +529,7 @@ int pc_compile(int argc, char *argv[])
   char incfname[_MAX_PATH];
   char codepage[MAXCODEPAGE+1];
   FILE *binf;
-  void *inpfmark;
+  int inpfmark;
   int lcl_packstr,lcl_needsemicolon,lcl_tabsize;
   #if !defined SC_LIGHT
     int hdrsize=0;
@@ -613,7 +616,7 @@ int pc_compile(int argc, char *argv[])
   } else {
     strcpy(inpfname,get_sourcefile(0));
   } /* if */
-  inpf_org=(FILE*)pc_opensrc(inpfname);
+  inpf_org=srcopen(inpfname);
   if (inpf_org==NULL)
     error(100,inpfname);
   freading=TRUE;
@@ -630,13 +633,13 @@ int pc_compile(int argc, char *argv[])
   } /* if */
   setconstants();               /* set predefined constants and tagnames */
   for (i=0; i<skipinput; i++)   /* skip lines in the input file */
-    if (pc_readsrc(inpf_org,pline,sLINEMAX)!=NULL)
+    if (srcgets(inpf_org,pline,sLINEMAX)!=NULL)
       fline++;                  /* keep line number up to date */
   skipinput=fline;
   sc_status=statFIRST;
   /* do the first pass through the file (or possibly two or more "first passes") */
   sc_parsenum=0;
-  inpfmark=pc_getpossrc(inpf_org);
+  inpfmark=inpf_org->pos;
   do {
     /* reset "defined" flag of all functions and global variables */
     reduce_referrers(&glbtab);
@@ -654,7 +657,7 @@ int pc_compile(int argc, char *argv[])
     /* reset the source file */
     inpf=inpf_org;
     freading=TRUE;
-    pc_resetsrc(inpf,inpfmark); /* reset file position */
+    srcseek(inpf,inpfmark);     /* reset file position */
     fline=skipinput;            /* reset line number */
     sc_reparse=FALSE;           /* assume no extra passes */
     sc_status=statFIRST;        /* resetglobals() resets it to IDLE */
@@ -740,7 +743,7 @@ int pc_compile(int argc, char *argv[])
   /* reset the source file */
   inpf=inpf_org;
   freading=TRUE;
-  pc_resetsrc(inpf,inpfmark);   /* reset file position */
+  srcseek(inpf,inpfmark);       /* reset file position */
   fline=skipinput;              /* reset line number */
   lexinit();                    /* clear internal flags of lex() */
   if (sc_listing)
@@ -775,10 +778,11 @@ int pc_compile(int argc, char *argv[])
     error(13);                  /* no entry point (no public functions) */
 
 cleanup:
-  if (inpf!=NULL) {             /* main source file is not closed, do it now */
-    pc_closesrc(inpf);
-    inpf=NULL;
-  }
+  if (inpf!=NULL && inpf!=inpf_org)
+    srcclose(inpf);
+  if (inpf_org!=NULL)           /* main source file is not closed, do it now */
+    srcclose(inpf_org);
+  inpf=inpf_org=NULL;
   /* write the binary file (the file is already open) */
   if (!(sc_asmfile || sc_listing) && errnum==0 && jmpcode==0) {
     assert(binf!=NULL);
@@ -817,7 +821,7 @@ cleanup:
         pc_printf("Data size:         %8ld bytes\n", (long)glb_declared*sizeof(cell));
         pc_printf("Stack/heap size:   %8ld bytes; ", (long)pc_stksize*sizeof(cell));
         pc_printf("estimated max. usage");
-        if (recursion)
+        if (recursion && pc_recursion)
           pc_printf(": unknown, due to recursion\n");
         else if ((pc_memflags & suSLEEP_INSTR)!=0)
           pc_printf(": unknown, due to the \"sleep\" instruction\n");
@@ -843,13 +847,15 @@ cleanup:
   delete_symbols(&loctab,0,TRUE,TRUE);    /* delete local variables if not yet
                                            * done (i.e. on a fatal error) */
   delete_symbols(&glbtab,0,TRUE,TRUE);
+  clear_symbol_indexes();
+  clear_fileconsts();
   line_sym=NULL;
   free(pc_deprecate);
   pc_deprecate=NULL;
   free(pc_recstr);
   pc_recstr=NULL;
-  hashtable_term(&symbol_cache_ht);
   delete_consttable(&tagname_tab);
+  memset(recent_tags,0,sizeof recent_tags);
   delete_consttable(&libname_tab);
   delete_consttable(&sc_automaton_tab);
   delete_consttable(&sc_state_tab);
@@ -857,6 +863,8 @@ cleanup:
   delete_aliastable();
   delete_pathtable();
   delete_sourcefiletable();
+  delete_srctexttable();
+  delete_srcskiptable();
   delete_dbgstringtable();
   #if !defined NO_DEFINE
     delete_substtable();
@@ -901,13 +909,22 @@ int pc_addconstant(char *name,cell value,int tag)
   return 1;
 }
 
+static constvalue **recent_tag(const char *name)
+{
+  unsigned int hash=0;
+
+  while (*name!='\0')
+    hash=hash*31+(unsigned char)*name++;
+  return &recent_tags[hash%TAGHASHSIZE];
+}
+
 #if defined __cplusplus
   extern "C"
 #endif
 int pc_addtag(char *name)
 {
   cell val;
-  constvalue *ptr;
+  constvalue *ptr,**recent;
   int last,tag;
 
   if (name==NULL) {
@@ -919,12 +936,18 @@ int pc_addtag(char *name)
   } /* if */
 
   assert(strchr(name,':')==NULL); /* colon should already have been stripped */
+  recent=recent_tag(name);
+  if (*recent!=NULL && strcmp(name,(*recent)->name)==0)
+    return (int)((*recent)->value & TAGMASK);
+
   last=0;
   ptr=tagname_tab.first;
   while (ptr!=NULL) {
     tag=(int)(ptr->value & TAGMASK);
-    if (strcmp(name,ptr->name)==0)
+    if (strcmp(name,ptr->name)==0) {
+      *recent=ptr;
       return tag;       /* tagname is known, return its sequence number */
+    } /* if */
     tag &= (int)~FIXEDTAG;
     if (tag>last)
       last=tag;
@@ -935,7 +958,7 @@ int pc_addtag(char *name)
   tag=last+1;           /* guaranteed not to exist already */
   if (isupper(*name))
     tag |= (int)FIXEDTAG;
-  append_constval(&tagname_tab,name,(cell)tag,0);
+  *recent=append_constval(&tagname_tab,name,(cell)tag,0);
   return tag;
 }
 
@@ -1021,7 +1044,6 @@ static void initglobals(void)
   litq=NULL;             /* the literal queue */
   glbtab.next=NULL;      /* clear global variables/constants table */
   loctab.next=NULL;      /*   "   local      "    /    "       "   */
-  hashtable_init(&symbol_cache_ht, sizeof(symbol *),(16384/3*2),NULL); /* 16384 slots */
   tagname_tab.first=tagname_tab.last=NULL; /* tagname table */
   libname_tab.first=libname_tab.last=NULL; /* library table (#pragma library "..." syntax) */
 
@@ -3472,12 +3494,13 @@ static int operatorname(char *name)
   return opertok;
 }
 
-static int operatoradjust(int opertok,symbol *sym,char *opername,int resulttag)
+static int operatoradjust(int opertok,symbol **psym,char *opername,int resulttag)
 {
   int tags[2]={0,0};
   int count=0;
   arginfo *arg;
   char tmpname[sNAMEMAX+1];
+  symbol *sym=*psym;
   symbol *oldsym;
 
   if (opertok==0)
@@ -3543,7 +3566,7 @@ static int operatoradjust(int opertok,symbol *sym,char *opername,int resulttag)
     for (i=0; i<oldsym->numrefers; i++)
       if (oldsym->refer[i]!=NULL)
         refer_symbol(sym,oldsym->refer[i]);
-    delete_symbol(&glbtab,oldsym);
+    sym=*psym=replace_symbol(&glbtab,oldsym,sym);
   } /* if */
   rename_symbol(sym,tmpname);
 
@@ -3584,23 +3607,31 @@ static char *tag2str(char *dest,int tag)
 {
   tag &= TAGMASK;
   assert(tag>=0);
-  sprintf(dest,"0%x",tag);
+  dest[0]='0';
+  strcpy(&dest[1],itoh((ucell)tag));
   return isdigit(dest[1]) ? &dest[1] : dest;
 }
 
 SC_FUNC char *operator_symname(char *symname,char *opername,int tag1,int tag2,int numtags,int resulttag)
 {
-  char tagstr1[10], tagstr2[10];
+  char tagstr1[10]="", tagstr2[10];
+  char *left=tagstr1, *right;
   int opertok;
 
   assert(numtags>=1 && numtags<=2);
   opertok= (opername[1]=='\0') ? opername[0] : 0;
-  if (opertok=='=')
-    sprintf(symname,"%s%s%s",tag2str(tagstr1,resulttag),opername,tag2str(tagstr2,tag1));
-  else if (numtags==1 || opertok=='~')
-    sprintf(symname,"%s%s",opername,tag2str(tagstr1,tag1));
-  else
-    sprintf(symname,"%s%s%s",tag2str(tagstr1,tag1),opername,tag2str(tagstr2,tag2));
+  if (opertok=='=') {
+    left=tag2str(tagstr1,resulttag);
+    right=tag2str(tagstr2,tag1);
+  } else if (numtags==1 || opertok=='~') {
+    right=tag2str(tagstr2,tag1);
+  } else {
+    left=tag2str(tagstr1,tag1);
+    right=tag2str(tagstr2,tag2);
+  } /* if */
+  strcpy(symname,left);
+  strcat(symname,opername);
+  strcat(symname,right);
   return symname;
 }
 
@@ -3609,10 +3640,10 @@ static int parse_funcname(char *fname,int *tag1,int *tag2,char *opname)
   char *ptr,*name;
   int unary;
 
-  /* tags are only positive, so if the function name starts with a '-',
-   * the operator is an unary '-' or '--' operator.
+  /* tags are only positive, so if the function name starts with a '-' or '+',
+   * it is an unary operator (and strtol() must not take it for a sign).
    */
-  if (*fname=='-') {
+  if (*fname=='-' || *fname=='+') {
     *tag1=0;
     unary=TRUE;
     ptr=fname;
@@ -3866,7 +3897,7 @@ static void funcstub(int fnative)
   declargs(sym,FALSE);
   /* "declargs()" found the ")" */
   sc_attachdocumentation(sym);  /* attach any documentation to the function */
-  if (!operatoradjust(opertok,sym,symbolname,tag))
+  if (!operatoradjust(opertok,&sym,symbolname,tag))
     sym->usage &= ~uDEFINE;
   if (fpublic && opertok!=0) {
     char symname[2*sNAMEMAX+16];  /* allow space for user defined operators */
@@ -4040,7 +4071,7 @@ static int newfunc(char *firstname,int firsttag,int fpublic,int fstatic,int stoc
   pc_deprecate=NULL;
   /* declare all arguments */
   argcnt=declargs(sym,TRUE);
-  opererror=!operatoradjust(opertok,sym,symbolname,tag);
+  opererror=!operatoradjust(opertok,&sym,symbolname,tag);
   if (fpublic && opertok!=0) {
     char symname[2*sNAMEMAX+16];  /* allow space for user defined operators */
     funcdisplayname(symname,sym->name);
@@ -5021,46 +5052,95 @@ static void make_report(symbol *root,FILE *log,char *sourcefile)
  */
 static void reduce_referrers(symbol *root)
 {
-  int i,restart;
-  symbol *sym,*ref;
+  struct {
+    int referrers;
+    int firstuse;       /* index in "uses", -1 if there is none */
+  } *funcs;
+  struct {
+    symbol *referred;
+    int referidx;
+    int nextuse;
+  } *uses;
+  symbol **unused;
+  symbol *sym;
+  int numfuncs,numuses,numunused;
+  int i;
 
-  do {
-    restart=0;
-    for (sym=root->next; sym!=NULL; sym=sym->next) {
-      if (sym->parent!=NULL)
-        continue;                 /* hierarchical data type */
-      if (sym->ident==iFUNCTN
-          && (sym->usage & uNATIVE)==0
-          && (sym->usage & uPUBLIC)==0 && strcmp(sym->name,uMAINFUNC)!=0 && strcmp(sym->name,uENTRYFUNC)!=0
-          && !has_referrers(sym))
-      {
-        sym->usage&=~(uREAD | uWRITTEN);  /* erase usage bits if there is no referrer */
-        /* find all symbols that are referred by this symbol */
-        for (ref=root->next; ref!=NULL; ref=ref->next) {
-          if (ref->parent!=NULL)
-            continue;             /* hierarchical data type */
-          assert(ref->refer!=NULL);
-          for (i=0; i<ref->numrefers && ref->refer[i]!=sym; i++)
-            /* nothing */;
-          if (i<ref->numrefers) {
-            assert(ref->refer[i]==sym);
-            ref->refer[i]=NULL;
-            restart++;
-          } /* if */
-        } /* for */
-      } else if ((sym->ident==iVARIABLE || sym->ident==iARRAY)
-                 && (sym->usage & uPUBLIC)==0
-                 && sym->parent==NULL
-                 && !has_referrers(sym))
-      {
-        sym->usage&=~(uREAD | uWRITTEN);  /* erase usage bits if there is no referrer */
+  /* functions do not use the "compound" field, so it holds their numbers */
+  numfuncs=numuses=0;
+  for (sym=root->next; sym!=NULL; sym=sym->next) {
+    if (sym->ident==iFUNCTN)
+      sym->compound=numfuncs++;
+    if (sym->parent==NULL)
+      for (i=0; i<sym->numrefers; i++)
+        if (sym->refer[i]!=NULL)
+          numuses++;
+  } /* for */
+  funcs=malloc((numfuncs+1)*sizeof *funcs);
+  uses=malloc((numuses+1)*sizeof *uses);
+  unused=(symbol **)malloc((numfuncs+1)*sizeof(symbol *));
+  if (funcs==NULL || uses==NULL || unused==NULL)
+    error(103);                 /* insufficient memory */
+  for (i=0; i<numfuncs; i++) {
+    funcs[i].referrers=0;
+    funcs[i].firstuse=-1;
+  } /* for */
+
+  numuses=numunused=0;
+  for (sym=root->next; sym!=NULL; sym=sym->next) {
+    int count=0;
+    if (sym->parent!=NULL)
+      continue;                 /* hierarchical data type */
+    for (i=0; i<sym->numrefers; i++) {
+      if (sym->refer[i]!=NULL) {
+        assert(sym->refer[i]->ident==iFUNCTN);
+        uses[numuses].referred=sym;
+        uses[numuses].referidx=i;
+        uses[numuses].nextuse=funcs[sym->refer[i]->compound].firstuse;
+        funcs[sym->refer[i]->compound].firstuse=numuses++;
+        count++;
       } /* if */
     } /* for */
-    /* after removing a symbol, check whether more can be removed */
-  } while (restart>0);
+    if (sym->ident==iFUNCTN) {
+      funcs[sym->compound].referrers=count;
+      if (!has_referrers(sym))
+        unused[numunused++]=sym;
+    } /* if */
+  } /* for */
+
+  while (numunused>0) {
+    symbol *func=unused[--numunused];
+    if ((func->usage & (uNATIVE | uPUBLIC))!=0 || strcmp(func->name,uMAINFUNC)==0 || strcmp(func->name,uENTRYFUNC)==0)
+      continue;
+    func->usage&=~(uREAD | uWRITTEN);   /* erase usage bits if there is no referrer */
+    for (i=funcs[func->compound].firstuse; i>=0; i=uses[i].nextuse) {
+      sym=uses[i].referred;
+      assert(sym->refer[uses[i].referidx]==func);
+      sym->refer[uses[i].referidx]=NULL;
+      if (sym->ident==iFUNCTN && --funcs[sym->compound].referrers==0 && (sym->usage & uGLOBALREF)==0)
+        unused[numunused++]=sym;
+    } /* for */
+  } /* while */
+
+  for (sym=root->next; sym!=NULL; sym=sym->next) {
+    if (sym->ident==iFUNCTN)
+      sym->compound=0;
+    else if ((sym->ident==iVARIABLE || sym->ident==iARRAY)
+             && (sym->usage & uPUBLIC)==0
+             && sym->parent==NULL
+             && !has_referrers(sym))
+      sym->usage&=~(uREAD | uWRITTEN);  /* erase usage bits if there is no referrer */
+  } /* for */
+
+  free(funcs);
+  free(uses);
+  free(unused);
 }
 
 #if !defined SC_LIGHT
+#define MAX_CHAIN_STEPS 1000000L /* the number of call chains may grow exponentially */
+static long chainsteps;
+
 static long max_stacksize_recurse(symbol **sourcesym,symbol *sym,symbol **rsourcesym,long basesize,int *pubfuncparams,int *recursion)
 {
   long size,maxsize;
@@ -5073,6 +5153,8 @@ static long max_stacksize_recurse(symbol **sourcesym,symbol *sym,symbol **rsourc
   assert(recursion!=NULL);
 
   maxsize=sym->x.stacksize;
+  if (++chainsteps>MAX_CHAIN_STEPS && !pc_recursion)
+    return maxsize+basesize;
   for (i=0; i<sym->numrefers; i++) {
     if (sym->refer[i]!=NULL) {
       assert(sym->refer[i]->ident==iFUNCTN);
@@ -5113,8 +5195,48 @@ static long max_stacksize_recurse(symbol **sourcesym,symbol *sym,symbol **rsourc
     if (count>*pubfuncparams)
       *pubfuncparams=count;
   } /* if */
-
   return maxsize+basesize;
+}
+
+/* Calls that close a cycle are skipped, so for recursive programs the result is
+ * the size of a call chain without repeated functions: a lower bound.
+ */
+static long max_stacksize_fast(symbol *sym,long *memo,
+                               unsigned char *visit_state,int *recursion)
+{
+  long maxsize;
+  int i,index;
+
+  assert(sym!=NULL);
+  assert(sym->ident==iFUNCTN);
+  assert((sym->usage & uNATIVE)==0);
+  index=sym->compound;
+  assert(index>0);
+
+  if (visit_state[index]==2)
+    return memo[index];
+  if (visit_state[index]==1) {
+    *recursion=TRUE;
+    return 0;
+  } /* if */
+
+  visit_state[index]=1;
+  maxsize=sym->x.stacksize;
+  for (i=0; i<sym->numrefers; i++) {
+    if (sym->refer[i]!=NULL) {
+      long size;
+      assert(sym->refer[i]->ident==iFUNCTN);
+      assert((sym->refer[i]->usage & uNATIVE)==0);
+      size=sym->x.stacksize
+           +max_stacksize_fast(sym->refer[i],memo,visit_state,recursion);
+      if (maxsize<size)
+        maxsize=size;
+    } /* if */
+  } /* for */
+
+  visit_state[index]=2;
+  memo[index]=maxsize;
+  return maxsize;
 }
 
 static long max_stacksize(symbol *root,int *recursion)
@@ -5133,6 +5255,8 @@ static long max_stacksize(symbol *root,int *recursion)
   int maxparams,numfunctions;
   symbol *sym;
   symbol **symstack,**rsymstack;
+  long *memo;
+  unsigned char *visit_state;
 
   assert(root!=NULL);
   assert(recursion!=NULL);
@@ -5145,48 +5269,92 @@ static long max_stacksize(symbol *root,int *recursion)
         numfunctions++;
     } /* if */
   } /* for */
-  /* allocate function symbol stack */
-  symstack=(symbol **)malloc((numfunctions+1)*sizeof(symbol*));
-  rsymstack=(symbol **)malloc((numfunctions+1)*sizeof(symbol*));
-  if (symstack==NULL || rsymstack==NULL)
+  /* allocate function symbol stack; a function that calls itself can be on it twice */
+  symstack=(symbol **)malloc((numfunctions+2)*sizeof(symbol*));
+  rsymstack=(symbol **)malloc((numfunctions+2)*sizeof(symbol*));
+  memo=(long *)calloc((numfunctions+1),sizeof(long));
+  visit_state=(unsigned char *)calloc((numfunctions+1),sizeof(unsigned char));
+  if (symstack==NULL || rsymstack==NULL || memo==NULL || visit_state==NULL)
     error(103);         /* insufficient memory (fatal error) */
-  memset(symstack,0,(numfunctions+1)*sizeof(symbol*));
-  memset(rsymstack,0,(numfunctions+1)*sizeof(symbol*));
+  memset(symstack,0,(numfunctions+2)*sizeof(symbol*));
+  memset(rsymstack,0,(numfunctions+2)*sizeof(symbol*));
 
-  maxsize=0;
+  /* The compound field is unused for functions. Use it as a compact index
+   * into the memo table for the duration of this analysis. */
+  numfunctions=0;
   maxparams=0;
-  *recursion=FALSE;     /* assume no recursion */
   for (sym=root->next; sym!=NULL; sym=sym->next) {
-    int recursion_detected;
-    /* drop out if this is not a user-implemented function */
-    if (sym->ident!=iFUNCTN || (sym->usage & uNATIVE)!=0)
-      continue;
-    /* accumulate stack size for this symbol */
-    symstack[0]=sym;
-    assert(symstack[1]==NULL);
-    recursion_detected=FALSE;
-    size=max_stacksize_recurse(symstack,sym,rsymstack,0L,&maxparams,&recursion_detected);
-    if (recursion_detected && pc_recursion) {
-      if (rsymstack[1]==NULL) {
-        pc_printf("recursion detected: function %s directly calls itself\n", sym->name);
-      } else {
-        int i;
-        pc_printf("recursion detected: function %s indirectly calls itself:\n", sym->name);
-        pc_printf("%s ", sym->name);
-        for (i=1; rsymstack[i]!=NULL; i++) {
-          pc_printf("<- %s ", rsymstack[i]->name);
-        }
-        pc_printf("<- %s\n", sym->name);
-      }
-      *recursion=recursion_detected;
-    }
-    assert(size>=0);
-    if (maxsize<size)
-      maxsize=size;
+    if (sym->ident==iFUNCTN && (sym->usage & uNATIVE)==0) {
+      sym->compound=++numfunctions;
+      if ((sym->usage & uPUBLIC)!=0) {
+        arginfo *arg=sym->dim.arglist;
+        int count=0;
+        assert(arg!=0);
+        while (arg->ident!=0) {
+          count++;
+          arg++;
+        } /* while */
+        if (count>maxparams)
+          maxparams=count;
+      } /* if */
+    } /* if */
   } /* for */
 
+  maxsize=0;
+  *recursion=FALSE;     /* assume no recursion */
+  for (sym=root->next; sym!=NULL; sym=sym->next) {
+    if (sym->ident==iFUNCTN && (sym->usage & uNATIVE)==0) {
+      size=max_stacksize_fast(sym,memo,visit_state,recursion);
+      assert(size>=0);
+      if (maxsize<size)
+        maxsize=size;
+    } /* if */
+  } /* for */
+  if (*recursion) {
+    /* the result above depends on where the cycles are cut, so follow every
+     * call chain instead; if there are too many, use the longest one found
+     */
+    long chainsize=0;
+    chainsteps=0;
+    for (sym=root->next; sym!=NULL && (chainsteps<=MAX_CHAIN_STEPS || pc_recursion); sym=sym->next) {
+      int recursion_detected;
+      /* drop out if this is not a user-implemented function */
+      if (sym->ident!=iFUNCTN || (sym->usage & uNATIVE)!=0)
+        continue;
+      /* accumulate stack size for this symbol */
+      symstack[0]=sym;
+      assert(symstack[1]==NULL);
+      recursion_detected=FALSE;
+      size=max_stacksize_recurse(symstack,sym,rsymstack,0L,&maxparams,&recursion_detected);
+      assert(size>=0);
+      if (chainsize<size)
+        chainsize=size;
+      if (recursion_detected && pc_recursion) {
+        if (rsymstack[1]==NULL) {
+          pc_printf("recursion detected: function %s directly calls itself\n", sym->name);
+        } else {
+          int i;
+          pc_printf("recursion detected: function %s indirectly calls itself:\n", sym->name);
+          pc_printf("%s ", sym->name);
+          for (i=1; rsymstack[i]!=NULL; i++) {
+            pc_printf("<- %s ", rsymstack[i]->name);
+          }
+          pc_printf("<- %s\n", sym->name);
+        }
+      }
+    } /* for */
+    if (chainsteps<=MAX_CHAIN_STEPS || pc_recursion || maxsize<chainsize)
+      maxsize=chainsize;
+  } /* if */
+
+  for (sym=root->next; sym!=NULL; sym=sym->next) {
+    if (sym->ident==iFUNCTN && (sym->usage & uNATIVE)==0)
+      sym->compound=0;
+  } /* for */
   free((void*)symstack);
   free((void*)rsymstack);
+  free((void*)memo);
+  free((void*)visit_state);
   maxsize++;                  /* +1 because a zero cell is always pushed on top
                                * of the stack to catch stack overwrites */
   return maxsize+(maxparams+1);/* +1 because # of parameters is always pushed on entry */
@@ -5666,14 +5834,19 @@ SC_FUNC symbol *add_builtin_string_constant(char *name,const char *val,
   sym=findglb(name,sSTATEVAR);
   if (sym==NULL)
     sym=findloc(name);
-  if (sym!=NULL) {
-    if (sym->ident!=iARRAY) {
-      error(21,name);           /* symbol already defined */
-      return NULL;
-    } /* if */
-  } else {
-    sym=addsym(name,0,iARRAY,vclass,0,uDEFINE | uSTOCK);
+  if (sym!=NULL && sym->ident!=iARRAY) {
+    error(21,name);             /* symbol already defined */
+    return NULL;
   } /* if */
+  return set_builtin_string_constant(sym,name,val,vclass);
+}
+
+/* adds the constant if "sym" is NULL */
+SC_FUNC symbol *set_builtin_string_constant(symbol *sym,char *name,
+                                            const char *val,int vclass)
+{
+  if (sym==NULL)
+    sym=addsym(name,0,iARRAY,vclass,0,uDEFINE | uSTOCK);
   sym->addr=(litidx+glb_declared)*sizeof(cell);
   /* Store this constant only if it's used somewhere. This can be detected
    * in the second stage. */
@@ -6020,6 +6193,7 @@ static int test(int label,int parens,int invert)
   cell constval;
   symbol *sym;
   int localstaging=FALSE;
+  const short save_intest=sc_intest;
 
   if (!staging) {
     stgset(TRUE);               /* start staging */
@@ -6030,7 +6204,6 @@ static int test(int label,int parens,int invert)
     #endif
   } /* if */
 
-  PUSHSTK_I(sc_intest);
   sc_intest=TRUE;
   endtok=0;
   if (parens!=TEST_PLAIN) {
@@ -6061,7 +6234,7 @@ static int test(int label,int parens,int invert)
   } /* if */
   if (ident==iCONSTEXPR) {      /* constant expression */
     int testtype=0;
-    sc_intest=(short)POPSTK_I();/* restore stack */
+    sc_intest=save_intest;      /* restore */
     stgdel(index,cidx);
     if (constval) {             /* code always executed */
       error(206);               /* redundant test: always non-zero */
@@ -6084,7 +6257,7 @@ static int test(int label,int parens,int invert)
   else
     jmp_eq0(label);             /* jump to label if false (equal to 0) */
   markexpr(sEXPR,NULL,0);       /* end expression (give optimizer a chance) */
-  sc_intest=(short)POPSTK_I();  /* double typecast to avoid warning with Microsoft C */
+  sc_intest=save_intest;        /* restore */
   if (localstaging) {
     stgout(0);                  /* output queue from the very beginning (see
                                  * assert() when localstaging is set to TRUE) */
@@ -6347,6 +6520,7 @@ static int doswitch(void)
   constvalue *cse,*csp,*newval;
   char labelname[sNAMEMAX+1];
   symstate *assignments=NULL;
+  short save_allowtags;
 
   endtok= matchtoken('(') ? ')' : tDO;
   ident=doexpr(TRUE,FALSE,FALSE,FALSE,&swtag,NULL,TRUE,NULL);   /* evaluate switch expression */
@@ -6391,7 +6565,7 @@ static int doswitch(void)
       if (swdefault!=FALSE)
         error(15);        /* "default" case must be last in switch statement */
       lbl_case=getlabel();
-      PUSHSTK_I(sc_allowtags);
+      save_allowtags=sc_allowtags;
       sc_allowtags=FALSE; /* do not allow tagnames here */
       do {
         casecount++;
@@ -6456,7 +6630,7 @@ static int doswitch(void)
         } /* if */
       } while (matchtoken(','));
       needtoken(':');                   /* ':' ends the case */
-      sc_allowtags=(short)POPSTK_I();   /* reset */
+      sc_allowtags=save_allowtags;      /* reset */
       setlabel(lbl_case);
       statement(NULL,FALSE);
       jumplabel(lbl_exit);
@@ -6550,7 +6724,7 @@ static void docase(int isdefault)
   if (!isdefault) {
     /* try to skim through the case values, so they won't be
      * misinterpreted as a separate statement later */
-    PUSHSTK_I(sc_allowtags);
+    const short save_allowtags=sc_allowtags;
     sc_allowtags=FALSE;             /* do not allow tagnames here */
     do {
       /* no need to verify the values, as the error output is blocked
@@ -6560,7 +6734,7 @@ static void docase(int isdefault)
       if (matchtoken(tDBLDOT))
         constexpr(NULL,NULL,NULL);
     } while (matchtoken(','));
-    sc_allowtags=(short)POPSTK_I(); /* reset */
+    sc_allowtags=save_allowtags;    /* reset */
   } /* if */
   needtoken(':');                   /* ':' ends the case */
 }

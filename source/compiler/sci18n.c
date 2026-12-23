@@ -388,38 +388,32 @@ SC_FUNC cell get_utf8_char(const unsigned char *string,const unsigned char **end
 }
 #endif
 
-SC_FUNC int scan_utf8(FILE *fp,const char *filename)
+SC_FUNC int scan_utf8(srcfile *file,const char *filename)
 {
   #if defined NO_UTF8
     return 0;
   #else
-    void *resetpos=pc_getpossrc(fp);
-    int utf8=TRUE;
-    int firstchar=TRUE,bom_found=FALSE;
-    const unsigned char *ptr;
+    srctext *src=file->src;
 
-    while (utf8 && pc_readsrc(fp,pline,sLINEMAX)!=NULL) {
-      ptr=pline;
-      if (firstchar) {
-        /* check whether the very first character on the very first line
-         * starts with a BYTE order mark
-         */
-        cell c=get_utf8_char(ptr,&ptr);
-        bom_found= (c==0xfeff);
-        utf8= (c>=0);
-        firstchar=FALSE;
-      } /* if */
-      while (utf8 && *ptr!='\0')
-        utf8= (get_utf8_char(ptr,&ptr)>=0);
-    } /* while */
-    pc_resetsrc(fp,resetpos);
-    if (bom_found) {
-      unsigned char bom[3];
-      if (!utf8)
-        error(77,filename);     /* malformed UTF-8 encoding */
-      pc_readsrc(fp,bom,3);
-      assert(bom[0]==0xef && bom[1]==0xbb && bom[2]==0xbf);
+    if (src->utf8<0) {
+      const unsigned char *ptr=src->text;
+      const unsigned char *end=ptr+src->length;
+      src->utf8=TRUE;
+      while (src->utf8 && ptr<end) {
+        if (*ptr<0x80)
+          ptr++;                /* US-ASCII */
+        else
+          src->utf8= (get_utf8_char(ptr,&ptr)>=0);
+      } /* while */
     } /* if */
-    return utf8;
+    /* check whether the very first character on the very first line is a
+     * BYTE order mark
+     */
+    if (get_utf8_char(src->text,NULL)==0xfeff) {
+      if (!src->utf8)
+        error(77,filename);     /* malformed UTF-8 encoding */
+      srcseek(file,3);
+    } /* if */
+    return src->utf8;
   #endif  /* NO_UTF8 */
 }

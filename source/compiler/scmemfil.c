@@ -118,38 +118,24 @@ unsigned int mfread(MEMFILE *mf,unsigned char *buffer,unsigned int size)
 
 char *mfgets(MEMFILE *mf,char *string,unsigned int size)
 {
-  char *ptr;
-  unsigned int read;
-  long seek;
+  const char *source,*end;
+  char *ptr=string;
 
   assert(mf!=NULL);
+  assert(size>1);
 
-  read=mfread(mf,(unsigned char *)string,size);
-  if (read==0)
+  if (mf->offs>=mf->usedoffs)
     return NULL;
-  seek=0L;
+  source=mf->base+mf->offs;
+  end=mf->base+mf->usedoffs;
+  if ((unsigned long)(end-source)>size-1)
+    end=source+size-1;
 
-  /* make sure that the string is zero-terminated */
-  assert(read<=size);
-  if (read<size) {
-    string[read]='\0';
-  } else {
-    string[size-1]='\0';
-    seek=-1;            /* undo reading the character that gets overwritten */
-  } /* if */
-
-  /* find the first '\n' */
-  ptr=strchr(string,'\n');
-  if (ptr!=NULL) {
-    *(ptr+1)='\0';
-    seek=(long)(ptr-string)+1-(long)read;
-  } /* if */
-
-  /* undo over-read */
-  assert(seek<=0);      /* should seek backward only */
-  if (seek!=0)
-    mfseek(mf,seek,SEEK_CUR);
-
+  do {
+    *ptr=*source++;
+  } while (*ptr++!='\n' && source<end);
+  *ptr='\0';
+  mf->offs+=(long)(ptr-string);
   return string;
 }
 
