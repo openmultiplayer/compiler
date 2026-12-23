@@ -821,8 +821,8 @@ cleanup:
         pc_printf("Data size:         %8ld bytes\n", (long)glb_declared*sizeof(cell));
         pc_printf("Stack/heap size:   %8ld bytes; ", (long)pc_stksize*sizeof(cell));
         pc_printf("estimated max. usage");
-        if (recursion)
-          pc_printf(": unknown, due to recursion; at least %ld cells (%ld bytes)\n",stacksize,stacksize*sizeof(cell));
+        if (recursion && pc_recursion)
+          pc_printf(": unknown, due to recursion\n");
         else if ((pc_memflags & suSLEEP_INSTR)!=0)
           pc_printf(": unknown, due to the \"sleep\" instruction\n");
         else
@@ -5138,6 +5138,9 @@ static void reduce_referrers(symbol *root)
 }
 
 #if !defined SC_LIGHT
+#define MAX_CHAIN_STEPS 1000000L /* the number of call chains may grow exponentially */
+static long chainsteps;
+
 static long max_stacksize_recurse(symbol **sourcesym,symbol *sym,symbol **rsourcesym,long basesize,int *pubfuncparams,int *recursion)
 {
   long size,maxsize;
@@ -5150,6 +5153,8 @@ static long max_stacksize_recurse(symbol **sourcesym,symbol *sym,symbol **rsourc
   assert(recursion!=NULL);
 
   maxsize=sym->x.stacksize;
+  if (++chainsteps>MAX_CHAIN_STEPS && !pc_recursion)
+    return maxsize+basesize;
   for (i=0; i<sym->numrefers; i++) {
     if (sym->refer[i]!=NULL) {
       assert(sym->refer[i]->ident==iFUNCTN);
@@ -5264,15 +5269,15 @@ static long max_stacksize(symbol *root,int *recursion)
         numfunctions++;
     } /* if */
   } /* for */
-  /* allocate function symbol stack */
-  symstack=(symbol **)malloc((numfunctions+1)*sizeof(symbol*));
-  rsymstack=(symbol **)malloc((numfunctions+1)*sizeof(symbol*));
+  /* allocate function symbol stack; a function that calls itself can be on it twice */
+  symstack=(symbol **)malloc((numfunctions+2)*sizeof(symbol*));
+  rsymstack=(symbol **)malloc((numfunctions+2)*sizeof(symbol*));
   memo=(long *)calloc((numfunctions+1),sizeof(long));
   visit_state=(unsigned char *)calloc((numfunctions+1),sizeof(unsigned char));
   if (symstack==NULL || rsymstack==NULL || memo==NULL || visit_state==NULL)
     error(103);         /* insufficient memory (fatal error) */
-  memset(symstack,0,(numfunctions+1)*sizeof(symbol*));
-  memset(rsymstack,0,(numfunctions+1)*sizeof(symbol*));
+  memset(symstack,0,(numfunctions+2)*sizeof(symbol*));
+  memset(rsymstack,0,(numfunctions+2)*sizeof(symbol*));
 
   /* The compound field is unused for functions. Use it as a compact index
    * into the memo table for the duration of this analysis. */
@@ -5305,8 +5310,13 @@ static long max_stacksize(symbol *root,int *recursion)
         maxsize=size;
     } /* if */
   } /* for */
-  if (pc_recursion && *recursion) {
-    for (sym=root->next; sym!=NULL; sym=sym->next) {
+  if (*recursion) {
+    /* the result above depends on where the cycles are cut, so follow every
+     * call chain instead; if there are too many, use the longest one found
+     */
+    long chainsize=0;
+    chainsteps=0;
+    for (sym=root->next; sym!=NULL && (chainsteps<=MAX_CHAIN_STEPS || pc_recursion); sym=sym->next) {
       int recursion_detected;
       /* drop out if this is not a user-implemented function */
       if (sym->ident!=iFUNCTN || (sym->usage & uNATIVE)!=0)
@@ -5315,8 +5325,11 @@ static long max_stacksize(symbol *root,int *recursion)
       symstack[0]=sym;
       assert(symstack[1]==NULL);
       recursion_detected=FALSE;
-      max_stacksize_recurse(symstack,sym,rsymstack,0L,&maxparams,&recursion_detected);
-      if (recursion_detected) {
+      size=max_stacksize_recurse(symstack,sym,rsymstack,0L,&maxparams,&recursion_detected);
+      assert(size>=0);
+      if (chainsize<size)
+        chainsize=size;
+      if (recursion_detected && pc_recursion) {
         if (rsymstack[1]==NULL) {
           pc_printf("recursion detected: function %s directly calls itself\n", sym->name);
         } else {
@@ -5330,6 +5343,8 @@ static long max_stacksize(symbol *root,int *recursion)
         }
       }
     } /* for */
+    if (chainsteps<=MAX_CHAIN_STEPS || pc_recursion || maxsize<chainsize)
+      maxsize=chainsize;
   } /* if */
 
   for (sym=root->next; sym!=NULL; sym=sym->next) {
