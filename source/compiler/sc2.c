@@ -2827,20 +2827,23 @@ SC_FUNC void litadd(cell value)
 
 /*  litinsert
  *
- *  Inserts a value into the literal queue. This is sometimes necessary for
+ *  Inserts a value "count" times into the literal queue. This is sometimes
+ *  necessary for
  *  initializing multi-dimensional arrays.
  *
  *  Global references: litidx  (altered)
  *                     litq    (altered)
  */
-SC_FUNC void litinsert(cell value,int pos)
+SC_FUNC void litinsert(cell value,int pos,int count)
 {
-  chk_grow_litq();
-  assert(litidx<litmax);
+  int i;
+
   assert(pos>=0 && pos<=litidx);
-  memmove(litq+(pos+1),litq+pos,(litidx-pos)*sizeof(cell));
-  litidx++;
-  litq[pos]=value;
+  for (i=0; i<count; i++)
+    litadd(0);          /* only to grow the queue */
+  memmove(litq+(pos+count),litq+pos,(litidx-count-pos)*sizeof(cell));
+  for (i=0; i<count; i++)
+    litq[pos+i]=value;
 }
 
 /*  litchar

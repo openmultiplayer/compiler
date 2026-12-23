@@ -745,7 +745,7 @@ SC_FUNC int matchtoken(int token);
 SC_FUNC int tokeninfo(cell *val,char **str);
 SC_FUNC int needtoken(int token);
 SC_FUNC void litadd(cell value);
-SC_FUNC void litinsert(cell value,int pos);
+SC_FUNC void litinsert(cell value,int pos,int count);
 SC_FUNC int alphanum(char c);
 SC_FUNC int ishex(char c);
 SC_FUNC void clear_symbol_indexes(void);
