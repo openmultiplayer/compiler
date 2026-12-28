@@ -1346,19 +1346,23 @@ int AMXAPI amx_NumNatives(AMX *amx, int *number)
 static char *amx_FirstNativeName(AMX_HEADER *hdr)
 {
   int numpublics;
-  char *name;
+  char *curname;
 
   if (!USENAMETABLE(hdr))
     return NULL;
   numpublics=NUMENTRIES(hdr,publics,natives);
   if (numpublics) {
-    /* Get the name of the last public, then skip it. Decrement first: GETENTRY does not parenthesize its index. */
+    /* Get the name of the last public, then skip it. */
     --numpublics;
-    name=GETENTRYNAME(hdr,GETENTRY(hdr,publics,numpublics));
-    return name+strlen(name)+1;
+    curname=GETENTRYNAME(hdr,GETENTRY(hdr,publics,numpublics));
+    /* Skip the current name, with its NULL. */
+    curname=curname+strlen(curname)+1;
+  } else {
+    /* Probably a rare case, but we could have 0 publics, in which case the native names are the
+       first in the nametable.  The nametable starts with the maximum name length, so skip that. */
+    curname=(char*)hdr+hdr->nametable+sizeof(int16_t);
   }
-  /* Without publics the natives are the first names, after the maximum name length which starts the name table. */
-  return (char*)hdr+hdr->nametable+sizeof(int16_t);
+  return curname;
 }
 #endif
 
@@ -1400,6 +1404,9 @@ int AMXAPI amx_FindNative(AMX* amx, const char* name, int* index)
   if (entries) {
     int idx = 0;
     #ifdef AMX_WIDE_POINTERS
+      /* We know that the nametable is in order.  We can't use the offset in `func` to jump in to
+         that table, but we can search through it manually (and sadly linearly).  Since *all*
+         native pointers might be clobbered we need to start with the last public name instead. */
       char* curname = amx_FirstNativeName(hdr);
       if (curname == NULL) {
         /* Old AMX versions. */
