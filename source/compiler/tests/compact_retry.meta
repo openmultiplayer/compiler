@@ -1,0 +1,7 @@
+{
+  'test_type': 'output_check',
+  'extra_args': ['-C+'],
+  'errors': """
+compact_retry.pwn(9) : warning 232: output file is written, but with compact encoding disabled
+  """
+}

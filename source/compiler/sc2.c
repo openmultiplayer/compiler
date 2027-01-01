@@ -964,6 +964,7 @@ static void chrcat(char *str,char chr)
 static int preproc_expr(cell *val,int *tag)
 {
   int result;
+  int saved_litidx=litidx;
   int index;
   cell code_index;
   char *term;
@@ -997,6 +998,7 @@ static int preproc_expr(cell *val,int *tag)
   preproc_end=NULL;
   *term='\0';                           /* erase the token (if still present) */
   lexclr(FALSE);                        /* clear any "pushed" tokens */
+  litidx=saved_litidx;                  /* discard literals parsed in the directive */
   return result;
 }
 
@@ -2013,8 +2015,12 @@ static void skiplines(int level,int pos,int line)
   } /* if */
 
   if (skipped.src!=NULL || !SKIPPING || icomment!=0 || imlstring!=0
-      || sc_listing || sc_makereport || pc_isrecording)
+      || sc_listing || pc_isrecording)
     return;
+  #if !defined SC_LIGHT
+    if (sc_makereport)
+      return;
+  #endif
   known=find_srcskip(inpf,iflevel);
   if (known!=NULL) {
     srcseek(inpf,known->to);

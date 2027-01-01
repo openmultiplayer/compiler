@@ -892,6 +892,9 @@ SC_FUNC int assemble(FILE *fout,FILE *fin)
   } /* while */
   for (i=0; i<numlabelrefs; i++)
     codetab[labelrefs[i]]=lbltab[codetab[labelrefs[i]]];
+  /* Encoding can restart assembly with a new label table. */
+  free(lbltab);
+  lbltab=NULL;
 
   bytes_in=0;
   bytes_out=0;
@@ -904,11 +907,10 @@ SC_FUNC int assemble(FILE *fout,FILE *fin)
   if (bytes_out-bytes_in>0)
     longjmp(compact_err,1);
 
-  free(lbltab);
   free(codetab);
   free(labelrefs);
   free(datatab);
-  lbltab=codetab=NULL;
+  codetab=NULL;
   labelrefs=NULL;
   datatab=NULL;
   codesize=labelrefsize=datasize=0;
