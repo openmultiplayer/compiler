@@ -219,6 +219,11 @@ static int optproccall = TRUE;  /* support "procedure call" */
 static int verbosity  = 1;      /* verbosity level, 0=quiet, 1=normal, 2=verbose */
 static int sc_reparse = 0;      /* needs 3th parse because of changed prototypes? */
 static int sc_parsenum = 0;     /* number of the extra parses */
+/* Indexed by the sequential tag id, without its public and fixed bits. */
+#define REPARSE_RESULT  0x01  /* a call preceded the tagged function declaration */
+#define REPARSE_OPERAND 0x02  /* an operator accepts this tag */
+static unsigned char *reparse_tags = NULL;
+static size_t reparse_capacity = 0;
 static int wq[wqTABSZ];         /* "while queue", internal stack for nested loops */
 static int *wqptr;              /* pointer to next entry */
 static time_t now;              /* current timestamp, for built-in constants "__time" and "__timestamp" */
@@ -657,6 +662,8 @@ int pc_compile(int argc, char *argv[])
     pc_resetsrc(inpf,inpfmark); /* reset file position */
     fline=skipinput;            /* reset line number */
     sc_reparse=FALSE;           /* assume no extra passes */
+    if (reparse_tags!=NULL)
+      memset(reparse_tags,0,reparse_capacity);
     sc_status=statFIRST;        /* resetglobals() resets it to IDLE */
     setstringconstants();
     setfileconst(inpfname);
@@ -849,6 +856,9 @@ cleanup:
   free(pc_recstr);
   pc_recstr=NULL;
   hashtable_term(&symbol_cache_ht);
+  free(reparse_tags);
+  reparse_tags=NULL;
+  reparse_capacity=0;
   delete_consttable(&tagname_tab);
   delete_consttable(&libname_tab);
   delete_consttable(&sc_automaton_tab);
@@ -3472,6 +3482,35 @@ static int operatorname(char *name)
   return opertok;
 }
 
+/* A call before the declaration initially has no return tag. If its tag is
+ * also an operator operand, the first pass may have missed a call. Record
+ * both as we parse so declaration order does not matter. */
+static void track_reparse_tag(int tag,unsigned char use)
+{
+  size_t id;
+
+  if (sc_status!=statFIRST || tag==0)
+    return;
+  id=(unsigned)tag & ~(PUBLICTAG | FIXEDTAG);
+  if (id>=reparse_capacity) {
+    size_t capacity=2*(id+1);
+    unsigned char *tags=(unsigned char *)realloc(reparse_tags,capacity);
+    if (tags==NULL)
+      error(103);                  /* insufficient memory */
+    memset(tags+reparse_capacity,0,capacity-reparse_capacity);
+    reparse_tags=tags;
+    reparse_capacity=capacity;
+  } /* if */
+  reparse_tags[id]|=use;
+  if (reparse_tags[id]==(REPARSE_RESULT | REPARSE_OPERAND) && !sc_reparse) {
+    int curstatus=sc_status;
+    sc_status=statWRITE;          /* warnings are suppressed during the initial scan */
+    error(208);
+    sc_status=curstatus;
+    sc_reparse=TRUE;
+  } /* if */
+}
+
 static int operatoradjust(int opertok,symbol *sym,char *opername,int resulttag)
 {
   int tags[2]={0,0};
@@ -3531,6 +3570,10 @@ static int operatoradjust(int opertok,symbol *sym,char *opername,int resulttag)
 
   /* change the operator name */
   assert(!strempty(opername));
+  /* For operator= the destination is the result tag, not an operand. */
+  track_reparse_tag(tags[0],REPARSE_OPERAND);
+  if (count==2)
+    track_reparse_tag(tags[1],REPARSE_OPERAND);
   operator_symname(tmpname,opername,tags[0],tags[1],count,resulttag);
   if ((oldsym=findglb(tmpname,sGLOBAL))!=NULL) {
     int i;
@@ -3758,19 +3801,8 @@ SC_FUNC char *funcdisplayname(char *dest,char *funcname)
 
 static void check_reparse(symbol *sym)
 {
-  /* if the function was used before being declared, and it has a tag for the
-   * result, add a third pass (as second "skimming" parse) because the function
-   * result may have been used with user-defined operators, which have now
-   * been incorrectly flagged (as the return tag was unknown at the time of
-   * the call)
-   */
-  if ((sym->usage & (uPROTOTYPED | uREAD))==uREAD && sym->tag!=0) {
-    int curstatus=sc_status;
-    sc_status=statWRITE;  /* temporarily set status to WRITE, so the warning isn't blocked */
-    error(208);
-    sc_status=curstatus;
-    sc_reparse=TRUE;      /* must add another pass to "initial scan" phase */
-  } /* if */
+  if ((sym->usage & (uPROTOTYPED | uREAD))==uREAD)
+    track_reparse_tag(sym->tag,REPARSE_RESULT);
 }
 
 static void funcstub(int fnative)
@@ -4118,20 +4150,21 @@ static int newfunc(char *firstname,int firsttag,int fpublic,int fstatic,int stoc
   rettype=(sym->usage & uRETVALUE);      /* set "return type" variable */
   curfunc=sym;
   define_args();        /* add the symbolic info for the function arguments */
-  #if !defined SC_LIGHT
-    if (matchtoken('{')) {
-      lexpush();
-    } else {
-      /* Insert a separator so that comments following the statement will not
-       * be attached to this function; they should be attached to the next
-       * function. This is not a problem for functions having a compound block,
-       * because the closing brace is an explicit "end token" for the function.
-       * With single statement functions, the preprocessor may overread the
-       * source code before the parser determines an "end of statement".
-       */
+  if (matchtoken('{')) {
+    lexpush();
+  } else {
+    /* Without outer braces the body starts at level 0. The arguments were
+     * assigned on entry, before any of its conditional branches. */
+    symbol *arg;
+    for (arg=loctab.next; arg!=NULL; arg=arg->next)
+      if (arg->assignlevel==1)
+        arg->assignlevel=0;
+    #if !defined SC_LIGHT
+      /* A single statement has no closing brace, so lookahead may already
+       * have read the next function's documentation. */
       insert_docstring_separator();
-    } /* if */
-  #endif
+    #endif
+  } /* if */
   sc_curstates=state_id;/* set state id, for accessing global state variables */
   statement(NULL,FALSE);
   sc_curstates=0;

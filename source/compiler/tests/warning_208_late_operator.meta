@@ -1,0 +1,7 @@
+{
+  'test_type': 'output_check',
+  'errors': """
+warning_208_late_operator.pwn(7) : warning 208: function with tag result used before definition, forcing reparse
+warning_208_late_operator.pwn(2) : error 071: user-defined operator must be declared before use (function "operator+(Tag:,Tag:)")
+"""
+}
