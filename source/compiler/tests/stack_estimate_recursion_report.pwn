@@ -1,7 +1,5 @@
-// With -R+, every function from which the walk meets recursion is reported,
-// with the chain of callers the walk took last. The chain does not always
-// contain the recursion itself (Helper is reported, but only Walk calls
-// itself); this is how the report has always worked.
+// With -R+, report a real cycle once per recursive component.
+// Helper and Base cannot call back into the functions that call them.
 
 Fact(n)
 {
