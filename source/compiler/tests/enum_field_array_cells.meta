@@ -1,0 +1,7 @@
+{
+  'test_type': 'output_check',
+  'errors': """
+enum_field_array_cells.pwn(9) : error 047: array sizes do not match, or destination array is too small
+enum_field_array_cells.pwn(10) : error 047: array sizes do not match, or destination array is too small
+"""
+}

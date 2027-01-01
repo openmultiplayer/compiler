@@ -1,0 +1,12 @@
+{
+  'test_type': 'output_check',
+  'errors': """
+enum_field_array_bounds.pwn(16) : error 047: array sizes do not match, or destination array is too small
+enum_field_array_bounds.pwn(17) : error 047: array sizes do not match, or destination array is too small
+enum_field_array_bounds.pwn(18) : error 047: array sizes do not match, or destination array is too small
+enum_field_array_bounds.pwn(19) : error 047: array sizes do not match, or destination array is too small
+enum_field_array_bounds.pwn(20) : error 047: array sizes do not match, or destination array is too small
+enum_field_array_bounds.pwn(21) : error 047: array sizes do not match, or destination array is too small
+enum_field_array_bounds.pwn(22) : error 047: array sizes do not match, or destination array is too small
+"""
+}

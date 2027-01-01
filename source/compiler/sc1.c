@@ -3135,7 +3135,7 @@ static void decl_enum(int vclass,int fstatic)
   value=0;                              /* default starting value */
   warn_overflow=warn_noeffect=FALSE;
   do {
-    int idxtag,fieldtag;
+    int idxtag,fieldtag,isarray;
     int symline;
     symbol *sym;
     if (matchtoken('}')) {              /* quick exit if '}' follows ',' */
@@ -3152,7 +3152,8 @@ static void decl_enum(int vclass,int fstatic)
     } /* if */
     size=(inctok==taADD) ? increment : 1;/* default increment of 'val' */
     fieldtag=0;                         /* default field tag */
-    if (matchtoken('[')) {
+    isarray=matchtoken('[');
+    if (isarray) {
       constexpr(&size,&fieldtag,NULL);  /* get size */
       needtoken(']');
     } /* if */
@@ -3210,6 +3211,10 @@ static void decl_enum(int vclass,int fstatic)
       /* add the constant to a separate list as well */
       if (enumroot!=NULL) {
         sym->usage |= uENUMFIELD;
+        if (isarray)
+          sym->flags |= flagENUMARRAY;
+        else
+          sym->flags &= ~flagENUMARRAY;
         append_constval(enumroot,constname,value,tag);
       } /* if */
     } /* if */
