@@ -49,17 +49,13 @@ main()
 	// But it shouldn't warn if there are only trailing whitespaces after the name.
 	__pragma("naked   ");
 
-	// Warning 200 is going to be temporarily disabled, so the compiler
-	// shouldn't warn about the first variable having too long name.
-	// Also the parameter strings contain excess whitespaces, the compiler
-	// should ignore them.
-	__pragma("warning push ", "warning disable 200  ");
+	// Use tag mismatches so this test works with different symbol name limits.
+	// Ignore the extra whitespace in the warning options.
+	__pragma("warning push ", "warning disable 213  ");
 	new
-		long_name_zzzzzzzzz_zzzzzzzzz_zzzzzzzzz_ __pragma("unused"),
-		// `__pragma("warning")` takes effect immediately, so the compiler
-		// should warn that the name of the next variable is too long.
-		// warning 200: symbol "long_name2_zzzzzzzz_zzzzzzzzz_z" is truncated to 31 characters
-		__pragma("warning enable 200   ", "unused") long_name2_zzzzzzzz_zzzzzzzzz_zzzzzzzzz_ __pragma("unused");
+		first = Tag:1 __pragma("unused"),
+		// Re-enabling the warning must take effect within this declaration.
+		__pragma("warning enable 213   ", "unused") second = Tag:2;
 	__pragma("warning pop    ");
 
 	// Warn if the parameter of "warning disable" is not a number.

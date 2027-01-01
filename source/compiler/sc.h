@@ -243,6 +243,7 @@ typedef struct s_symbol {
 #define uMODIFIED   0x4000
 
 #define flagDEPRECATED 0x01  /* symbol is deprecated (avoid use) */
+#define flagENUMARRAY  0x02  /* enum field with an explicit array dimension */
 #define flagNAKED     0x10  /* function is naked */
 #define flagPREDEF    0x20  /* symbol is pre-defined; successor of uPREDEF */
 
@@ -268,6 +269,7 @@ typedef struct s_value {
   char ident;           /* iCONSTEXPR, iVARIABLE, iARRAY, iARRAYCELL,
                          * iEXPRESSION or iREFERENCE */
   char boolresult;      /* boolean result for relational operators */
+  symbol *arrayfield;   /* enum array field at this exact subscript, if any */
   cell *arrayidx;       /* last used array indices, for checking self assignment */
 } value;
 
