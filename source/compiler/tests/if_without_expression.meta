@@ -1,0 +1,8 @@
+{
+  'test_type': 'output_check',
+  'errors': """
+if_without_expression.pwn(1) : error 029: invalid expression, assumed zero
+if_without_expression.pwn(4) : error 029: invalid expression, assumed zero
+if_without_expression.pwn(7) : error 037: invalid string (possibly non-terminated string)
+  """
+}

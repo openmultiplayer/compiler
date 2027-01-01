@@ -60,6 +60,18 @@ if(UNIX)
   link_libraries(pthread)
 endif()
 
+# optimize across source files in the release builds
+if(MSVC)
+  set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} /GL")
+  set(CMAKE_SHARED_LINKER_FLAGS_RELEASE "${CMAKE_SHARED_LINKER_FLAGS_RELEASE} /LTCG")
+  set(CMAKE_EXE_LINKER_FLAGS_RELEASE "${CMAKE_EXE_LINKER_FLAGS_RELEASE} /LTCG")
+elseif(UNIX AND CMAKE_C_COMPILER_ID STREQUAL "GNU")
+  foreach(config RELEASE RELWITHDEBINFO)
+    set(CMAKE_C_FLAGS_${config}
+        "${CMAKE_C_FLAGS_${config}} -O3 -flto -fno-semantic-interposition")
+  endforeach()
+endif()
+
 if(APPLE)
   set(CMAKE_MACOSX_RPATH ON)
   set(CMAKE_INSTALL_RPATH "${CMAKE_INSTALL_PREFIX}/lib")
@@ -71,9 +83,6 @@ include_directories(${CMAKE_CURRENT_BINARY_DIR})
 
 # The Pawn compiler shared library
 set(PAWNC_SRCS
-  hashtable/wrap_hashtable.c
-  hashtable/wrap_hashtable.h
-  hashtable/hashtable.h
   libpawnc.c
   lstring.c
   lstring.h

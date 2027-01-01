@@ -271,12 +271,41 @@ SC_FUNC void setfiledirect(char *name)
   } /* if */
 }
 
+static symbol **fileconsts=NULL;
+static int fileconsts_size=0;
+
+static symbol **fileconst(int number)
+{
+  if (number>=fileconsts_size) {
+    int size=2*number+64;
+    symbol **syms=(symbol **)realloc(fileconsts,size*sizeof(symbol *));
+    if (syms==NULL)
+      error(103);               /* insufficient memory */
+    memset(&syms[fileconsts_size],0,(size-fileconsts_size)*sizeof(symbol *));
+    fileconsts=syms;
+    fileconsts_size=size;
+  } /* if */
+  return &fileconsts[number];
+}
+
 SC_FUNC void setfileconst(char *name)
 {
   symbol *sym;
 
-  sym=add_builtin_string_constant("__file",name,sGLOBAL);
+  if (fcurrent>0) {
+    symbol **known=fileconst(fcurrent);
+    sym=*known=set_builtin_string_constant(*known,"__file",name,sGLOBAL);
+  } else {
+    sym=add_builtin_string_constant("__file",name,sGLOBAL);
+  } /* if */
   sym->fnumber=fcurrent;
+}
+
+SC_FUNC void clear_fileconsts(void)
+{
+  free(fileconsts);
+  fileconsts=NULL;
+  fileconsts_size=0;
 }
 
 SC_FUNC void setlinedirect(int line)
