@@ -1,0 +1,8 @@
+{
+  'test_type': 'output_check',
+  'errors': """
+enum_field_array_types.pwn(18) : warning 229: index tag mismatch (symbol "v"): expected tag "OtherAxis", but found "Axis"
+enum_field_array_types.pwn(19) : error 047: array sizes do not match, or destination array is too small
+enum_field_array_types.pwn(20) : error 048: array dimensions do not match
+"""
+}

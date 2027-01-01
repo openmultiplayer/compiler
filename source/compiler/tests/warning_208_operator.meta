@@ -1,0 +1,6 @@
+{
+  'test_type': 'output_check',
+  'errors': """
+warning_208_operator.pwn(7) : warning 208: function with tag result used before definition, forcing reparse
+"""
+}

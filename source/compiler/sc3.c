@@ -1778,6 +1778,18 @@ static int hier2(value *lval)
   } /* switch */
 }
 
+/* Constant folding may retain the original field symbol in e.g. field + 1.
+ * A fixed-size reference must start at the field and fit in the current row. */
+static int is_array_field(const symbol *array,const value *index)
+{
+  const symbol *field=index->sym;
+
+  return (field->flags & flagENUMARRAY)!=0
+         && field->tag==array->x.tags.index && index->tag==field->tag
+         && index->constval==field->addr && index->constval>=0
+         && field->dim.array.length<=array->dim.array.length-index->constval;
+}
+
 /*  hier1
  *
  *  The highest hierarchy level: it looks for pointer and array indices
@@ -1954,9 +1966,12 @@ restart:
        * from the field and save the size of the field too. Otherwise, the
        * tag is the one from the array symbol.
        */
+      lval1->arrayfield=NULL;
       if (lval2.ident==iCONSTEXPR && lval2.sym!=NULL
           && lval2.sym->dim.array.length>0 && sym->dim.array.level==0)
       {
+        if (close==']' && is_array_field(sym,&lval2))
+          lval1->arrayfield=lval2.sym;
         if (lval2.tag==sym->x.tags.index && lval1->constval>1 && matchtoken('[')) {
           /* an array indexed with an enumeration field may be considered a sub-array */
           lexpush();
@@ -2154,6 +2169,7 @@ static int primary(value *lval)
 static void clear_value(value *lval)
 {
   lval->sym=NULL;
+  lval->arrayfield=NULL;
   lval->constval=0L;
   lval->tag=0;
   lval->ident=0;
@@ -2485,7 +2501,11 @@ static int nesting=0;
               if (arg[argidx].dim[0]!=0) {
                 assert(arg[argidx].dim[0]>0);
                 if (lval.ident==iARRAYCELL) {
-                  error(47);        /* array sizes must match */
+                  const symbol *field=lval.arrayfield;
+                  if (!lvalue || field==NULL || arg[argidx].dim[0]!=field->dim.array.length)
+                    error(47);      /* array sizes must match */
+                  else
+                    check_index_tagmismatch(arg[argidx].name,arg[argidx].idxtag[0],field->x.tags.field,TRUE,0);
                 } else {
                   assert(lval.constval!=0); /* literal array must have a size */
                   /* A literal array must have exactly the same size as the
@@ -2828,4 +2848,3 @@ static int constant(value *lval)
   } /* if */
   return TRUE;                  /* yes, it was a constant value */
 }
-

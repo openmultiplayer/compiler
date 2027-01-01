@@ -1,0 +1,5 @@
+{
+  'test_type': 'runtime',
+  'output': 'enum_field_array_unsized.amx returns 50',
+  'should_fail': False
+}

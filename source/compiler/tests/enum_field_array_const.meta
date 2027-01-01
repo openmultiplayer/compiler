@@ -1,0 +1,6 @@
+{
+  'test_type': 'output_check',
+  'errors': """
+enum_field_array_const.pwn(7) : error 035: argument type mismatch (argument 1)
+"""
+}
