@@ -1,0 +1,15 @@
+{
+  'test_type': 'output_check',
+  'extra_args': ['-v2', '-R+'],
+  'stdout_pattern': r"""
+^recursion detected: function Again directly calls itself
+recursion detected: function Fact directly calls itself
+recursion detected: function Walk directly calls itself
+recursion detected: function Ping indirectly calls itself:
+Ping <- Pong <- Ping
+Header size: .*
+Code size: .*
+Data size: .*
+Stack/heap size: .*; estimated max\. usage: unknown, due to recursion
+"""
+}

@@ -5099,135 +5099,243 @@ static void reduce_referrers(symbol *root)
 }
 
 #if !defined SC_LIGHT
-static long max_stacksize_recurse(symbol **sourcesym,symbol *sym,symbol **rsourcesym,long basesize,int *pubfuncparams,int *recursion)
+/* A function's referrers are its callers. Tarjan's algorithm finishes each
+ * strongly connected component after its callers outside the component.
+ * Those callers' estimates can therefore be reused on every incoming path.
+ * Both walks use explicit frames so that deep Pawn calls do not consume the
+ * compiler's C stack. Index zero means "none"; compound is unused for functions.
+ */
+typedef struct s_stacknode {
+  symbol *sym;
+  long size;              /* frame plus the largest known caller chain */
+  int index,lowlink;      /* discovery order and Tarjan's low link */
+  int component;          /* zero until removed from the component stack */
+  int link;               /* previous entry on the component stack */
+  int selfcall;           /* a singleton can still be recursive */
+  int onpath;             /* active count, or path position during reporting */
+} stacknode;
+
+typedef struct s_stackframe {
+  stacknode *node;
+  int next;               /* next caller to examine */
+} stackframe;
+
+#define STACKNODE(nodes,sym) (&(nodes)[(sym)->compound])
+
+/* A recursive component may have exponentially many simple paths. Spend a
+ * single budget on these paths, never on the linear walk of the whole graph.
+ * Count caller slots, including deleted entries, rather than just functions. */
+#define MAX_STACK_STEPS 1000000L
+
+static long recursive_stacksize(stacknode *nodes,stacknode *start,stackframe *path,long *steps,int isroot)
 {
-  long size,maxsize;
-  int i,stkpos;
+  int depth=0;
+  long size,maximum;
 
-  assert(sourcesym!=NULL);
-  assert(sym!=NULL);
-  assert(sym->ident==iFUNCTN);
-  assert((sym->usage & uNATIVE)==0);
-  assert(recursion!=NULL);
-
-  maxsize=sym->x.stacksize;
-  for (i=0; i<sym->numrefers; i++) {
-    if (sym->refer[i]!=NULL) {
-      assert(sym->refer[i]->ident==iFUNCTN);
-      assert((sym->refer[i]->usage & uNATIVE)==0); /* a native function cannot refer to a user-function */
-      *(rsourcesym)=sym;
-      *(rsourcesym+1)=NULL;
-      for (stkpos=0; sourcesym[stkpos]!=NULL; stkpos++) {
-        if (sym->refer[i]==sourcesym[stkpos]) {   /* recursion detection */
-          *recursion=TRUE;
-          goto break_recursion;         /* recursion was detected, quit loop */
-        } /* if */
-      } /* for */
-      /* add this symbol to the stack */
-      sourcesym[stkpos]=sym;
-      sourcesym[stkpos+1]=NULL;
-      /* check size of callee */
-      size=max_stacksize_recurse(sourcesym,sym->refer[i],rsourcesym+1,sym->x.stacksize,pubfuncparams,recursion);
-      if (maxsize<size)
-        maxsize=size;
-      /* remove this symbol from the stack */
-      sourcesym[stkpos]=NULL;
+  path[0].node=start;
+  path[0].next=0;
+  /* The original walk marks the starting function immediately, then
+   * marks each caller only when leaving it for its own caller. Thus a
+   * non-root self-call can contribute a second frame. */
+  start->onpath=isroot;
+  size=maximum=start->sym->x.stacksize;
+  while (depth>=0) {
+    stackframe *frame=&path[depth];
+    symbol *sym=frame->node->sym;
+    if (frame->next<sym->numrefers && *steps>0) {
+      symbol *ref=sym->refer[frame->next++];
+      stacknode *caller;
+      (*steps)--;
+      if (ref==NULL)
+        continue;
+      caller=STACKNODE(nodes,ref);
+      if (caller->onpath) {
+        /* Keep the original estimator's cutoff at the first cycle. */
+        frame->next=sym->numrefers;
+      } else if (caller->component!=start->component) {
+        if (size+caller->size>maximum)
+          maximum=size+caller->size;
+      } else {
+        size+=ref->x.stacksize;
+        if (size>maximum)
+          maximum=size;
+        depth++;
+        frame->node->onpath++;
+        path[depth].node=caller;
+        path[depth].next=0;
+      } /* if */
+    } else {
+      size-=sym->x.stacksize;
+      depth--;
+      if (depth>=0)
+        path[depth].node->onpath--;
     } /* if */
-  } /* for */
-  break_recursion:
+  } /* while */
+  start->onpath=0;
+  return maximum;
+}
 
-  if ((sym->usage & uPUBLIC)!=0) {
-    /* Find out how many parameters a public function has, then see if this
-     * is bigger than some maximum
-     */
-    arginfo *arg=sym->dim.arglist;
-    int count=0;
-    assert(arg!=0);
-    while (arg->ident!=0) {
-      count++;
-      arg++;
-    } /* while */
-    assert(pubfuncparams!=0);
-    if (count>*pubfuncparams)
-      *pubfuncparams=count;
+/* Follow one internal caller per function until a name repeats. Only the
+ * repeated part is a cycle. Printing one witness per component keeps -R+
+ * independent of the number of possible paths through the component. */
+static void report_recursion(stacknode *nodes,stacknode *node,stackframe *path)
+{
+  int i,depth=0,first;
+
+  while (!node->onpath) {
+    symbol *sym=node->sym;
+    node->onpath=depth+1;
+    path[depth++].node=node;
+    for (i=0; i<sym->numrefers; i++) {
+      if (sym->refer[i]!=NULL) {
+        stacknode *caller=STACKNODE(nodes,sym->refer[i]);
+        if (caller->component==node->component) {
+          node=caller;
+          break;
+        } /* if */
+      } /* if */
+    } /* for */
+    assert(i<sym->numrefers);
+  } /* while */
+  first=node->onpath-1;
+  if (first==depth-1) {
+    pc_printf("recursion detected: function %s directly calls itself\n",node->sym->name);
+  } else {
+    pc_printf("recursion detected: function %s indirectly calls itself:\n",node->sym->name);
+    for (i=first; i<depth; i++)
+      pc_printf("%s <- ",path[i].node->sym->name);
+    pc_printf("%s\n",node->sym->name);
   } /* if */
-
-  return maxsize+basesize;
+  for (i=0; i<depth; i++)
+    path[i].node->onpath=0;
 }
 
 static long max_stacksize(symbol *root,int *recursion)
 {
-  /* Loop over all non-native functions. For each function, loop
-   * over all of its referrers, accumulating the stack requirements.
-   * Detect (indirect) recursion with a "mark-and-sweep" algorithm.
-   * I (mis-)use the "compound" field of the symbol structure for
-   * the marker, as this field is unused for functions.
-   *
-   * Note that the stack is shared with the heap. A host application
-   * may "eat" cells from the heap as well, through amx_Allot(). The
-   * stack requirements are thus only an estimate.
-   */
-  long size,maxsize;
-  int maxparams,numfunctions;
   symbol *sym;
-  symbol **symstack,**rsymstack;
+  stacknode *nodes;
+  stackframe *path;
+  int count=0,maxparams=0,order=0,top=0,start;
+  long maxsize=0,steps=MAX_STACK_STEPS;
 
-  assert(root!=NULL);
-  assert(recursion!=NULL);
-  /* count number of functions (for allocating the stack for recursion detection) */
-  numfunctions=0;
+  assert(root!=NULL && recursion!=NULL);
+  *recursion=FALSE;
   for (sym=root->next; sym!=NULL; sym=sym->next) {
-    if (sym->ident==iFUNCTN) {
+    if (sym->ident==iFUNCTN && (sym->usage & uNATIVE)==0) {
       assert(sym->compound==0);
-      if ((sym->usage & uNATIVE)==0)
-        numfunctions++;
+      count++;
+      if ((sym->usage & uPUBLIC)!=0) {
+        arginfo *arg=sym->dim.arglist;
+        int params=0;
+        assert(arg!=NULL);
+        while (arg[params].ident!=0)
+          params++;
+        if (params>maxparams)
+          maxparams=params;
+      } /* if */
     } /* if */
   } /* for */
-  /* allocate function symbol stack */
-  symstack=(symbol **)malloc((numfunctions+1)*sizeof(symbol*));
-  rsymstack=(symbol **)malloc((numfunctions+1)*sizeof(symbol*));
-  if (symstack==NULL || rsymstack==NULL)
-    error(103);         /* insufficient memory (fatal error) */
-  memset(symstack,0,(numfunctions+1)*sizeof(symbol*));
-  memset(rsymstack,0,(numfunctions+1)*sizeof(symbol*));
+  nodes=(stacknode *)calloc(count+1,sizeof(*nodes));
+  /* Each function can appear once, plus one self-call. */
+  path=(stackframe *)malloc((2*(size_t)count+1)*sizeof(*path));
+  if (nodes==NULL || path==NULL) {
+    free(nodes);
+    free(path);
+    error(103);                  /* insufficient memory (fatal error) */
+  } /* if */
 
-  maxsize=0;
-  maxparams=0;
-  *recursion=FALSE;     /* assume no recursion */
+  count=0;
   for (sym=root->next; sym!=NULL; sym=sym->next) {
-    int recursion_detected;
-    /* drop out if this is not a user-implemented function */
-    if (sym->ident!=iFUNCTN || (sym->usage & uNATIVE)!=0)
-      continue;
-    /* accumulate stack size for this symbol */
-    symstack[0]=sym;
-    assert(symstack[1]==NULL);
-    recursion_detected=FALSE;
-    size=max_stacksize_recurse(symstack,sym,rsymstack,0L,&maxparams,&recursion_detected);
-    if (recursion_detected && pc_recursion) {
-      if (rsymstack[1]==NULL) {
-        pc_printf("recursion detected: function %s directly calls itself\n", sym->name);
-      } else {
-        int i;
-        pc_printf("recursion detected: function %s indirectly calls itself:\n", sym->name);
-        pc_printf("%s ", sym->name);
-        for (i=1; rsymstack[i]!=NULL; i++) {
-          pc_printf("<- %s ", rsymstack[i]->name);
-        }
-        pc_printf("<- %s\n", sym->name);
-      }
-      *recursion=recursion_detected;
-    }
-    assert(size>=0);
-    if (maxsize<size)
-      maxsize=size;
+    if (sym->ident==iFUNCTN && (sym->usage & uNATIVE)==0) {
+      sym->compound=++count;
+      nodes[count].sym=sym;
+    } /* if */
   } /* for */
 
-  free((void*)symstack);
-  free((void*)rsymstack);
-  maxsize++;                  /* +1 because a zero cell is always pushed on top
-                               * of the stack to catch stack overwrites */
-  return maxsize+(maxparams+1);/* +1 because # of parameters is always pushed on entry */
+  for (start=1; start<=count; start++) {
+    int depth=0;
+    if (nodes[start].index!=0)
+      continue;
+    path[0].node=&nodes[start];
+    path[0].next=0;
+    while (depth>=0) {
+      stackframe *frame=&path[depth];
+      stacknode *node=frame->node;
+      symbol *func=node->sym;
+      if (node->index==0) {
+        node->index=node->lowlink=++order;
+        node->link=top;
+        top=func->compound;
+        node->size=func->x.stacksize;
+      } /* if */
+      if (frame->next<func->numrefers) {
+        symbol *ref=func->refer[frame->next++];
+        stacknode *caller;
+        if (ref==NULL)
+          continue;
+        assert(ref->ident==iFUNCTN && (ref->usage & uNATIVE)==0);
+        caller=STACKNODE(nodes,ref);
+        if (caller->index==0) {
+          depth++;
+          path[depth].node=caller;
+          path[depth].next=0;
+        } else if (caller->component==0) {
+          if (caller==node)
+            node->selfcall=TRUE;
+          if (caller->index<node->lowlink)
+            node->lowlink=caller->index;
+        } else if (func->x.stacksize+caller->size>node->size) {
+          node->size=func->x.stacksize+caller->size;
+        } /* if */
+        continue;
+      } /* if */
+
+      if (node->lowlink==node->index) {
+        int first=top,id=func->compound,i;
+        /* Keep the links while labelling the component. The path below
+         * the root belongs to its caller and must survive the local walks. */
+        for (i=first; i!=node->link; i=nodes[i].link)
+          nodes[i].component=id;
+        top=node->link;
+        if (first!=id || node->selfcall) {
+          if (pc_recursion)
+            report_recursion(nodes,node,path+depth);
+          for (i=first; i!=top; i=nodes[i].link) {
+            stacknode *member=&nodes[i];
+            long size=member->size;
+            if (steps>0) {
+              size=recursive_stacksize(nodes,member,path+depth,&steps,TRUE);
+              if (member->selfcall && steps>0)
+                member->size=recursive_stacksize(nodes,member,path+depth,&steps,FALSE);
+              else if (steps>0 || size>member->size)
+                member->size=size;
+            } /* if */
+            if (size>maxsize)
+              maxsize=size;
+          } /* for */
+          if (pc_recursion || steps==0)
+            *recursion=TRUE;
+        } else if (node->size>maxsize) {
+          maxsize=node->size;
+        } /* if */
+      } /* if */
+      depth--;
+      if (depth>=0) {
+        stacknode *parent=path[depth].node;
+        if (node->lowlink<parent->lowlink)
+          parent->lowlink=node->lowlink;
+        if (parent->sym->x.stacksize+node->size>parent->size)
+          parent->size=parent->sym->x.stacksize+node->size;
+      } /* if */
+    } /* while */
+  } /* for */
+  assert(top==0);
+  for (start=1; start<=count; start++)
+    nodes[start].sym->compound=0;
+  free(path);
+  free(nodes);
+  /* One sentinel cell plus the public parameter count and its count cell. */
+  return maxsize+maxparams+2;
 }
 #endif
 

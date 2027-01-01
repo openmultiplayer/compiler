@@ -1,0 +1,9 @@
+{
+  'test_type': 'output_check',
+  'extra_args': ['-v2', '-R+'],
+  'stdout_pattern': r"""
+^recursion detected: function F0 indirectly calls itself:
+F0 <- .* <- F0
+Header size: .*
+"""
+}

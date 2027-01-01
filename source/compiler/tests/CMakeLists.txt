@@ -23,6 +23,10 @@ if(PYTHONINTERP_FOUND)
         -i ../../../include
         ${test_name}
       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    # A regression can enumerate exponentially many paths even in a small fixture.
+    if(test_name MATCHES "^stack_estimate_")
+      set_tests_properties(${test_name} PROPERTIES TIMEOUT 15)
+    endif()
   endforeach()
 else()
   message("Python was not found, you will not be able to run the tests")
