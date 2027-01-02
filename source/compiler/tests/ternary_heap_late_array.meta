@@ -1,0 +1,11 @@
+{
+  'test_type': 'runtime',
+  'output': """
+array 0
+local 0
+local 0
+array 0
+ternary_heap_late_array.amx returns 0
+""",
+  'should_fail': False
+}

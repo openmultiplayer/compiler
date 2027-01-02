@@ -1,0 +1,6 @@
+{
+  'test_type': 'pcode_check',
+  'code_pattern': r"""
+\A(?![\s\S]*\bheap\b)[\s\S]*\bjzer\b
+"""
+}

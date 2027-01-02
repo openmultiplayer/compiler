@@ -1162,13 +1162,8 @@ static int hier13(value *lval)
       checkfunction(lval);      /* if the test is a function, that function
                                  * should return a value */
     } /* if */
-    if (sc_status!=statFIRST) {
-      #if !defined NDEBUG
-        int result=
-      #endif
-      popfront_heaplist(&heap1,&heap2);
-      assert(result);           /* pop off equally many items than were pushed */
-    } /* if */
+    if (sc_status!=statFIRST && !popfront_heaplist(&heap1,&heap2))
+      heap1=heap2=0;            /* this expression was not seen in the first pass */
     jmp_eq0(flab1);             /* go to second expression if primary register==0 */
     save_allowtags=sc_allowtags;
     sc_allowtags=FALSE;         /* do not allow tagnames here (colon is a special token) */
@@ -1208,7 +1203,19 @@ static int hier13(value *lval)
     } /* if */
     /* ??? if both are arrays, should check dimensions */
     check_tagmismatch(lval->tag,lval2.tag,FALSE,-1); /* tagname mismatch ('true' and 'false' expressions) */
-    setlabel(flab2);
+    if (sc_status==statWRITE && heap1<heap2) {
+      int flab3=getlabel();
+      jumplabel(flab3);         /* the "false" branch skips the adjustment */
+      setlabel(flab2);
+      modheap((heap2-heap1)*sizeof(cell));
+      setlabel(flab3);
+    } else {
+      if (sc_status==statWRITE && heap1>heap2) {
+        modheap((heap1-heap2)*sizeof(cell));
+        decl_heap=locheap+heap1;
+      } /* if */
+      setlabel(flab2);
+    } /* if */
     if (sc_status==statFIRST) {
       /* Calculate the max. heap space used by either branch and save values of
        * max - heap1 and max - heap2. On the second pass, we use these values
@@ -1216,11 +1223,14 @@ static int hier13(value *lval)
        * because we don't know (at compile time) which branch will be taken,
        * but the heap cannot be restored inside each branch because the result
        * on the heap may needed by the remaining expression.
+       * The saved values are only a hint: the passes may see different
+       * expressions (e.g. due to "#if defined func") and nested expressions
+       * are saved in a different order. Any difference that remains between
+       * the branches is adjusted above.
        */
       int max=(heap1>heap2) ? heap1 : heap2;
       push_heaplist(max-heap1,max-heap2);
     } /* if */
-    assert(sc_status!=statWRITE || heap1==heap2);
     if (lval->ident==iARRAY)
       lval->ident=iREFARRAY;    /* iARRAY becomes iREFARRAY */
     else if (lval->ident!=iREFARRAY)
